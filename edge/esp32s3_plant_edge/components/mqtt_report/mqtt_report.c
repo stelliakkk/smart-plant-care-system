@@ -58,7 +58,7 @@ static const char *TAG = "MQTT";
 #define TOPIC_ROOT          "plant"
 
 /* 一行 JSON 大约 120 字节, 给 256 足够宽裕 */
-#define PAYLOAD_BUF_SIZE    256
+#define PAYLOAD_BUF_SIZE    512
 
 /* ------------------------------ 内部状态 ------------------------------ */
 
@@ -159,7 +159,7 @@ static void on_mqtt_event(void *args, esp_event_base_t base, int32_t id, void *d
 
 /* ------------------------------ 实现 ------------------------------ */
 
-esp_err_t mqtt_report_init(const char *broker_uri, const char *device_id)
+esp_err_t mqtt_report_init(const char *broker_uri, const char *device_id, const char *password)
 {
     ESP_RETURN_ON_FALSE(broker_uri != NULL && device_id != NULL,
                         ESP_ERR_INVALID_ARG, TAG, "broker_uri/device_id is NULL");
@@ -170,6 +170,9 @@ esp_err_t mqtt_report_init(const char *broker_uri, const char *device_id)
 
     const esp_mqtt_client_config_t cfg = {
         .broker.address.uri = broker_uri,
+        .credentials.client_id = device_id,
+        .credentials.username = "edge",
+        .credentials.authentication.password = password,
         /* keepalive: 每隔这么久给 broker 发一次 PING, 证明"我还活着"。
          * 后端判离线是 30 秒, 而我们每 3 秒就有一条 status, 足够密。 */
         .session.keepalive = 30,
@@ -206,20 +209,26 @@ esp_err_t mqtt_report_publish_telemetry(const telemetry_sample_t *sample)
 
     /* 先把每个数值单独格式化成 JSON 片段, 再整体拼接 ——
      * 这样"某一项没数据"时只把那一项写成 null, 不影响其它字段。 */
-    char moisture[24], ec[24], temp[24], lux[24];
+    char moisture[24], ec[24], temp[24], lux[24], raw[24], mv[24];
     json_number(moisture, sizeof(moisture), sample->soil_moisture, 1);
     json_number(ec,       sizeof(ec),       sample->soil_ec,       2);
     json_number(temp,     sizeof(temp),     sample->temperature,   1);
     json_number(lux,      sizeof(lux),      sample->light_lux,     1);
 
+    json_number(raw, sizeof(raw), sample->salinity_raw, 0);
+    json_number(mv, sizeof(mv), sample->salinity_mv, 0);
+    const char *salinity_state = sample->salinity_status ? sample->salinity_status : "unknown";
+    const char *temperature_state = sample->temperature_status ? sample->temperature_status : "unknown";
     char payload[PAYLOAD_BUF_SIZE];
     const int n = snprintf(payload, sizeof(payload),
                            "{\"device_id\":\"%s\","
                            "\"soil_moisture\":%s,"
                            "\"soil_ec\":%s,"
                            "\"temperature\":%s,"
-                           "\"light_lux\":%s}",
-                           s_device_id, moisture, ec, temp, lux);
+                           "\"light_lux\":%s,"
+                           "\"salinity_raw\":%s,\"salinity_mv\":%s,"
+                           "\"salinity_status\":\"%s\",\"temperature_status\":\"%s\"}",
+                           s_device_id, moisture, ec, temp, lux, raw, mv, salinity_state, temperature_state);
 
     /* snprintf 返回"本来想写多少字节"。一旦 >= 缓冲区大小就说明被截断了,
      * 那是半截 JSON —— 宁可不发, 也不能发出去让后端解析失败。 */

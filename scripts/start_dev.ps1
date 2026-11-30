@@ -15,12 +15,13 @@
 它替你做掉的三件烦事:
     1) 自动找到 Node 22 —— PATH 里的 node 是 v18, Vite 6 根本跑不起来
     2) 检查 .venv / node_modules 是否就绪, 缺什么直接说清楚怎么补
-    3) MQTT broker 用 0.0.0.0 启动 —— 否则 ESP32 板子永远连不上
+    3) MQTT broker 绑定所选 Wi-Fi 的 IPv4，网页默认支持同一局域网登录
 =====================================================================
 #>
 [CmdletBinding()]
 param(
     [switch]$NoBroker,
+    [switch]$Lan = $true,
     [switch]$WithSim,
     [switch]$NoBrowser,
     [string]$NetworkProfile
@@ -88,6 +89,30 @@ function Test-Listening([int]$Port) {
 }
 
 # 轮询等端口就绪, 避免服务还没起来就去开浏览器
+function Assert-OwnedListener([string]$Name, [int]$Port, [string]$ExpectedAddress) {
+    $record = Join-Path $backend "data/dev-process-$Name.json"
+    if (Test-Path -LiteralPath $record) {
+        $owner = Get-Content -Raw -LiteralPath $record | ConvertFrom-Json
+        $process = Get-Process -Id $owner.id -ErrorAction SilentlyContinue
+        if ($process -and $process.StartTime.ToUniversalTime().Ticks.ToString() -eq $owner.started -and
+            $process.Path -eq $owner.executable) {
+            foreach ($listener in Get-NetTCPConnection -LocalPort $Port -State Listen) {
+                if ($ExpectedAddress -and $listener.LocalAddress -ne $ExpectedAddress) {
+                    throw "$Name 已在其他地址监听。请先停止旧实例，再按本次网络配置启动。"
+                }
+                $next = $listener.OwningProcess
+                while ($next -and $next -ne $owner.id) {
+                    $child = Get-CimInstance Win32_Process -Filter "ProcessId=$next"
+                    if (-not $child -or $child.CreationDate -lt $process.StartTime) { break }
+                    $next = $child.ParentProcessId
+                }
+                if ($next -eq $owner.id) { return }
+            }
+        }
+    }
+    throw "端口 $Port 已被其他服务占用。请在启动本项目之前处理端口冲突。"
+}
+
 function Wait-Listening([int]$Port, [int]$TimeoutSec = 60) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
@@ -138,19 +163,27 @@ function Write-GeneratedNetworkConfig([object]$Profile, [string]$ProfileName, [s
     return $broker
 }
 
-# 每个服务开一个独立窗口: 标题标明用途, 日志实时可见, 关掉窗口就停掉服务。
-#
-# 为什么用 ProcessStartInfo 而不是 Start-Process:
-#   Start-Process 会给"含空格的参数"自动补引号, 而我们的命令里本来就有引号
-#   (路径带空格, 必须引号), 一补就变成嵌套引号, cmd 解析直接翻车。
-#   ProcessStartInfo.Arguments 是原样交给系统的, 一个字符都不会被动, 最稳。
-function Start-SvcWindow([string]$Title, [string]$WorkDir, [string]$CmdLine) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName         = 'cmd.exe'
-    $psi.Arguments        = "/k title $Title && cd /d `"$WorkDir`" && $CmdLine"
-    $psi.WorkingDirectory = $WorkDir
-    $psi.UseShellExecute  = $true
-    [void][System.Diagnostics.Process]::Start($psi)
+function Start-DevService([string]$Name, [string]$WorkDir, [string]$Exe, [string]$Arguments) {
+    $logs = Join-Path $backend 'logs'
+    [void][IO.Directory]::CreateDirectory($logs)
+    $record = Join-Path $backend "data/dev-process-$Name.json"
+    if (Test-Path -LiteralPath $record) {
+        $owner = Get-Content -Raw -LiteralPath $record | ConvertFrom-Json
+        $existing = Get-Process -Id $owner.id -ErrorAction SilentlyContinue
+        if ($existing -and $existing.StartTime.ToUniversalTime().Ticks.ToString() -eq $owner.started) {
+            Write-Host "  $Name 已启动"
+            return
+        }
+    }
+    $options = @{
+        FilePath = $Exe; ArgumentList = $Arguments; WorkingDirectory = $WorkDir
+        PassThru = $true; WindowStyle = 'Hidden'
+        RedirectStandardOutput = Join-Path $logs "$Name.out.log"
+        RedirectStandardError = Join-Path $logs "$Name.err.log"
+    }
+    $process = Start-Process @options
+    @{ id=$process.Id; started=$process.StartTime.ToUniversalTime().Ticks.ToString(); executable=(Get-Item -LiteralPath $Exe).FullName } |
+        ConvertTo-Json | Set-Content -LiteralPath $record -Encoding utf8
 }
 
 function Write-Step([string]$Text) {
@@ -258,46 +291,56 @@ Write-Host '  OK 前端依赖: 已安装' -ForegroundColor Green
 # 让后面开出来的 cmd 窗口也优先用 Node 22
 $env:PATH = "$nodeDir;$env:PATH"
 
+Push-Location $backend
+try {
+    & $pyExe -m scripts.provision_access
+    if ($LASTEXITCODE -ne 0) { throw "本机访问密钥初始化失败" }
+} finally { Pop-Location }
+if (-not $NoBroker) {
+    $env:MQTT_HOST = $lanIp
+    # Select this installation's backend identity even if .env names an external broker.
+    $env:PLANT_LOCAL_BROKER = '1'
+}
+Write-Host '  网页登录密钥位于 backend/data/access.local.json（operator 可控制，viewer 只读）'
 # ------------------------- [1] MQTT broker -------------------------
 if ($NoBroker) {
     Write-Step '[1/4] MQTT broker: 已跳过 (-NoBroker)'
 }
 elseif (Test-Listening $brokerPort) {
+    Assert-OwnedListener broker $brokerPort $lanIp
     Write-Step "[1/4] MQTT broker: 端口 $brokerPort 已在运行, 跳过"
 }
 else {
-    Write-Step "[1/4] 启动 MQTT broker (监听 0.0.0.0:$brokerPort) ..."
-    Start-SvcWindow "[1] MQTT Broker :$brokerPort" $backend `
-        "`"$pyExe`" scripts\dev_broker.py --host 0.0.0.0 --port $brokerPort"
+    Write-Step "[1/4] 启动 MQTT broker (监听 ${lanIp}:$brokerPort) ..."
+    Start-DevService broker $backend $pyExe "-m scripts.dev_broker --host $lanIp --port $brokerPort"
     if (Wait-Listening $brokerPort 25) {
         Write-Host "  OK broker 已就绪 (板子连 mqtt://<本机IP>:$brokerPort)" -ForegroundColor Green
     }
     else {
-        Write-Host '  !! broker 没起来, 看 [1] 那个窗口的报错' -ForegroundColor Yellow
+        throw 'MQTT 启动失败，请检查 backend/logs/broker.err.log'
     }
 }
 
 # ------------------------- [2] 后端 -------------------------
 if (Test-Listening $backendPort) {
+    Assert-OwnedListener backend $backendPort '127.0.0.1'
     Write-Step "[2/4] 后端: 端口 $backendPort 已在运行, 跳过"
 }
 else {
     Write-Step "[2/4] 启动后端 uvicorn (127.0.0.1:$backendPort) ..."
-    Start-SvcWindow "[2] Backend :$backendPort" $backend `
-        "`"$pyExe`" -m uvicorn app.main:app --host 127.0.0.1 --port $backendPort"
+    Start-DevService backend $backend $pyExe "-m uvicorn app.main:app --host 127.0.0.1 --port $backendPort"
     if (Wait-Listening $backendPort 45) {
         Write-Host '  OK 后端已就绪' -ForegroundColor Green
     }
     else {
-        Write-Host '  !! 后端没起来, 看 [2] 那个窗口(常见: 依赖没装 / 端口被占)' -ForegroundColor Yellow
+        throw '后端启动失败，请检查 backend/logs/backend.err.log'
     }
 }
 
 # ------------------------- [3] 模拟设备(可选) -------------------------
 if ($WithSim) {
     Write-Step '[3/4] 启动模拟设备 (每 3 秒造一条数据) ...'
-    Start-SvcWindow '[4] Sim Device' $backend `
-        "`"$pyExe`" scripts\sim_device.py --host 127.0.0.1 --port $brokerPort --interval 3"
+    Start-DevService simulator $backend $pyExe "-m scripts.sim_device --interval 3"
     Start-Sleep -Seconds 2
 }
 else {
@@ -305,22 +348,24 @@ else {
 }
 
 # ------------------------- [4] 前端 -------------------------
+$bind = if ($Lan) { '0.0.0.0' } else { '127.0.0.1' }
 if (Test-Listening $frontendPort) {
+    Assert-OwnedListener frontend $frontendPort $bind
     Write-Step "[4/4] 前端: 端口 $frontendPort 已在运行, 跳过"
 }
 else {
     Write-Step "[4/4] 启动前端 Vite ($frontendPort) ..."
-    Start-SvcWindow "[3] Frontend :$frontendPort" $frontend 'npm run dev'
+    Start-DevService frontend $frontend (Join-Path $nodeDir 'node.exe') "node_modules/vite/bin/vite.js --host $bind --strictPort"
     if (Wait-Listening $frontendPort 90) {
         Write-Host '  OK 前端已就绪' -ForegroundColor Green
     }
     else {
-        Write-Host '  !! 前端没起来, 看 [3] 那个窗口的报错' -ForegroundColor Yellow
+        throw '前端启动失败，请检查 backend/logs/frontend.err.log'
     }
 }
 
 # ------------------------- 结果 -------------------------
-$url   = "http://localhost:$frontendPort"
+$url   = "http://127.0.0.1:$frontendPort"
 
 Write-Host ''
 Write-Host '  =====================================================' -ForegroundColor DarkCyan
@@ -328,7 +373,7 @@ Write-Host '   启动完成 —— 把下面这个地址粘到浏览器里:' -Fo
 Write-Host ''
 Write-Host "          $url" -ForegroundColor Yellow
 Write-Host ''
-if ($lanIp) {
+if ($Lan -and $lanIp) {
     Write-Host "   手机/平板(需同一个 WiFi): http://${lanIp}:$frontendPort" -ForegroundColor DarkGray
     if (-not $NoBroker) {
         Write-Host "   ESP32 要连的 broker     : mqtt://${lanIp}:$brokerPort" -ForegroundColor DarkGray

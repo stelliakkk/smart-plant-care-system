@@ -29,6 +29,8 @@ async function load() {
   }
 }
 
+function temperatureState(value) {return {ok:'正常',not_detected:'未识别/初始化失败',read_error:'读取失败'}[value] || '未记录'}
+function salinityState(value) {return {raw_only:'仅原始值',unavailable:'初始化失败',read_error:'读取失败'}[value] || '未记录'}
 onMounted(load)
 
 function fmt(ts) {
@@ -74,9 +76,12 @@ function num(v, digits = 1) {
           <th>记录时间</th>
           <th>来源</th>
           <th>相对湿度 %</th>
-          <th>EC mS/cm</th>
+          <th>EC估算 mS/cm（未标定）</th>
+          <th>估算参考ID</th>
+          <th>上报EC mS/cm</th>
           <th>探头温度 °C</th>
           <th>光照 lux</th>
+          <th>盐分 ADC raw</th><th>盐分 mV</th><th>探头状态</th>
         </tr>
       </thead>
       <tbody>
@@ -85,9 +90,13 @@ function num(v, digits = 1) {
           <td>{{ fmt(r.ts) }}</td>
           <td><ReadingSourceBadge :source="r.data_source" /></td>
           <td>{{ num(r.soil_moisture) }}</td>
+          <td>{{ num(r.ec_estimate, 2) }}</td>
+          <td>{{ r.ec_reference_id ?? '—' }}</td>
           <td>{{ num(r.soil_ec, 2) }}</td>
           <td>{{ num(r.temperature) }}</td>
           <td>{{ num(r.light_lux, 0) }}</td>
+          <td>{{ num(r.salinity_raw, 0) }}</td><td>{{ num(r.salinity_mv, 0) }}</td>
+          <td>温度：{{ temperatureState(r.temperature_status) }}；盐分：{{ salinityState(r.salinity_status) }}</td>
         </tr>
       </tbody>
     </table></div>
@@ -97,7 +106,9 @@ function num(v, digits = 1) {
     <h2 class="card-title">读数说明</h2>
     <p class="hint">
       “模拟”表示调试生成的数据；“来源未记录”表示旧记录没有保存来源。
-      相对湿度不是绝对含水率；设备当前只上传湿度和光照，EC 与温度留空。
+      相对湿度不是绝对含水率；新版固件上传DS18B20温度及盐分ADC原始值/电压。
+      EC估算以参考采样人为设为1.0，仅供demo趋势展示，不用于自动施肥。
+      参考ID不同的记录不能直接比较；重设基准不改写旧估算，历史缺失值不补造。上报EC保留原始字段，模拟值仍标注模拟。
     </p>
   </div>
 </template>

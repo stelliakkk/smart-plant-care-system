@@ -37,7 +37,7 @@ def _event(state, reason, record_id=None):
     state['events'] = [dict(ts=datetime.now().isoformat(), reason=reason, record_id=record_id)] + state['events'][:99]
 
 def status():
-    with cs._lock, SessionLocal() as db:
+    with cs.control_lock, SessionLocal() as db:
         row, state = _load(db)
         _save(db, row, state)
         until = datetime.fromisoformat(state['cooldown_until']) if state['cooldown_until'] else datetime.min
@@ -57,7 +57,7 @@ def status():
         return state
 
 def configure(actuator, enabled):
-    with cs._lock, SessionLocal() as db:
+    with cs.control_lock, SessionLocal() as db:
         row, state = _load(db)
         if actuator not in MODE_KEYS: raise ValueError('不支持的执行器')
         if actuator in PUMPS:
@@ -78,7 +78,7 @@ def configure(actuator, enabled):
 
 def pause_manual(actuator):
     if actuator not in MODE_KEYS: return
-    with cs._lock, SessionLocal() as db:
+    with cs.control_lock, SessionLocal() as db:
         row, state = _load(db)
         state[MODE_KEYS[actuator]] = False
         if actuator in PUMPS:
@@ -92,7 +92,7 @@ def pause_manual(actuator):
 
 def reconcile():
     """Heartbeat reconciliation retries unconfirmed policy changes; never retries spraying."""
-    with cs._lock:
+    with cs.control_lock:
         board = ds.get_status()
         if not board.online or not board.automation_ready: return
         state = status()
@@ -130,7 +130,7 @@ def spray_ack(command_id, result, reason):
 
 def evaluate(record):
     if record.get('source') != 'scheduled': return
-    with cs._lock, SessionLocal() as db:
+    with cs.control_lock, SessionLocal() as db:
         row, state = _load(db)
         if record['id'] <= state['last_record']: return
         state['last_record'] = record['id']
@@ -168,7 +168,7 @@ def evaluate(record):
                 _event(state, response.get('reason','指令未发出'),record['id']); _save(db,row,state)
 
 def reset_sequence():
-    with cs._lock, SessionLocal() as db:
+    with cs.control_lock, SessionLocal() as db:
         row,state=_load(db); state['count']=0;state['last_photo']='';state['eligible_after']=datetime.now().isoformat()
         for name in PUMPS:
             schedule=state['pump_schedules'][name]
@@ -182,7 +182,7 @@ def observe_light(data):
     outputs=data.get('actuators') or {}
     value=outputs.get('grow_light')
     if not isinstance(value,bool): return
-    with cs._lock, SessionLocal() as db:
+    with cs.control_lock, SessionLocal() as db:
         row,state=_load(db)
         previous=state.get('light_report')
         state['light_report']=value
@@ -198,7 +198,7 @@ def observe_light(data):
 def configure_pump(actuator, interval_sec, duration_ms):
     if actuator not in PUMPS or type(interval_sec) is not int or type(duration_ms) is not int or not 60<=interval_sec<=604800 or not 1<=duration_ms<=30000:
         raise ValueError('定时间隔60～604800秒，运行时长1～30000毫秒')
-    with cs._lock, SessionLocal() as db:
+    with cs.control_lock, SessionLocal() as db:
         row,state=_load(db)
         state[MODE_KEYS[actuator]]=False
         schedule=state['pump_schedules'][actuator]
@@ -224,7 +224,7 @@ def reserve_pump(command_id, actuator):
 
 def pump_tick():
     """Consume each due occurrence before publish; never replay missed/uncertain actions."""
-    with cs._lock:
+    with cs.control_lock:
         with SessionLocal() as db:
             _,state=_load(db)
             last=state.get('last_scheduled_pump')

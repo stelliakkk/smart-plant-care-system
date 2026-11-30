@@ -34,12 +34,13 @@ def mark_seen(
     device_id: str,
     rssi: int | None = None,
     uptime_s: int | None = None,
-    fault: str = "",
+    fault: str | None = None,
     boot_id: str | None = None,
     control_ready: bool | None = None,
     actuators: dict | None = None,
     automation: dict | None = None,
     automation_ready: bool = False,
+    low_sec: int | None = None, high_sec: int | None = None,
     timed_pumps_ready: bool | None = None,
     light_lux: float | None = None,
     light_fault: str = "",
@@ -56,6 +57,7 @@ def mark_seen(
         _uptime_seen[device_id] = now
     if boot_id is not None:
         if status.boot_id != boot_id:
+            status.light_delays=None
             status.automation_ready=False
             status.timed_pumps_ready=False
             status.automation={}
@@ -71,8 +73,13 @@ def mark_seen(
         status.automation_ready = automation_ready is True
         status.light_lux = light_lux
         status.light_fault = light_fault
+    if timed_pumps_ready is not None:
+        from app.schemas.device import LightDelays
+        valid = all(type(value) is int and 1 <= value <= 3600 for value in (low_sec, high_sec))
+        status.light_delays = LightDelays(low_sec=low_sec, high_sec=high_sec) if valid else None
     if timed_pumps_ready is not None: status.timed_pumps_ready = timed_pumps_ready is True
-    status.fault = fault
+    if fault is not None:
+        status.fault = fault
     _status_cache[device_id] = status
     return status
 
@@ -88,6 +95,12 @@ def get_status(device_id: str | None = None) -> DeviceStatus:
     ):
         status.online = False
     return status
+
+
+def estimated_uptime_ms(status: DeviceStatus) -> int:
+    now = datetime.now()
+    elapsed = now - _uptime_seen.get(status.device_id, now)
+    return int(((status.uptime_s or 0) + elapsed.total_seconds()) * 1000)
 
 
 def send_command(cmd: CommandRequest, device_id: str | None = None) -> bool:

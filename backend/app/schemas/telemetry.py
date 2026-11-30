@@ -8,7 +8,7 @@ ESP32 通过 MQTT 发上来的 JSON 必须能被它解析, 详见 docs/mqtt_topi
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 
 class TelemetryPayload(BaseModel):
@@ -24,6 +24,10 @@ class TelemetryPayload(BaseModel):
     soil_ec: float | None = Field(default=None, description="土壤盐分 mS/cm")
     temperature: float | None = Field(default=None, description="环境温度 °C")
     light_lux: float | None = Field(default=None, description="光照强度 lux")
+    salinity_raw: StrictInt | None = Field(default=None, ge=0, le=4095, description="盐分ADC原始值，非EC")
+    salinity_mv: StrictInt | None = Field(default=None, ge=0, le=4000, description="盐分模拟电压mV，非EC")
+    salinity_status: Literal["raw_only", "unavailable", "read_error", "unknown"] = "unknown"
+    temperature_status: Literal["ok", "not_detected", "read_error", "unknown"] = "unknown"
 
 
 class SensorReadingOut(TelemetryPayload):
@@ -32,3 +36,5 @@ class SensorReadingOut(TelemetryPayload):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
+    ec_estimate: float | None = Field(default=None, description="未标定的demo估算mS/cm，不用于控制")
+    ec_reference_id: int | None = Field(default=None, description="估算采用的参考读数ID")

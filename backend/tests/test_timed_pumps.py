@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
 import pytest
-from fastapi.testclient import TestClient
+from tests.client import operator_client
 from sqlalchemy import delete
 from app.main import app, _on_status
 from app.config import settings
@@ -30,7 +30,7 @@ def isolated(monkeypatch):
     ds._status_cache.clear()
 
 def due(name='pump', **values):
-    with cs._lock,SessionLocal() as db:
+    with cs.control_lock,SessionLocal() as db:
         row,state=auto._load(db);state[auto.MODE_KEYS[name]]=True
         state['pump_schedules'][name].update(interval_sec=60,duration_ms=1000,
             next_run=(datetime.now()-timedelta(seconds=1)).isoformat())
@@ -172,12 +172,12 @@ def test_unknown_receipt_and_duplicate_ticks_do_not_repeat(isolated):
 
 @pytest.mark.parametrize('bad',[dict(interval_sec=0),dict(interval_sec=604801),dict(duration_ms=0),dict(duration_ms=30001),dict(interval_sec=True),dict(duration_ms=1.5)])
 def test_api_rejects_invalid_schedule(isolated,bad):
-    with TestClient(app) as client:
+    with operator_client(app) as client:
         body=dict(actuator='pump',interval_sec=60,duration_ms=1000);body.update(bad)
         assert client.post('/api/device/pump-schedule',json=body).status_code==422
 
 def test_api_and_stop_all_pause_four_modes(isolated):
-    with TestClient(app) as client:
+    with operator_client(app) as client:
         assert client.post('/api/device/automation',json=dict(actuator='pump',enabled=True)).status_code==400
         assert client.post('/api/device/pump-schedule',json=dict(actuator='pump',interval_sec=120,duration_ms=2000)).status_code==200
         assert client.post('/api/device/automation',json=dict(actuator='pump',enabled=True)).status_code==200
@@ -197,7 +197,7 @@ def test_status_boot_update_waits_for_command_lock(isolated):
     def update():
         started.set();_on_status('plant/edge01/status',data)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        with cs._lock:
+        with cs.control_lock:
             future=pool.submit(update);assert started.wait(1)
             assert ds.get_status().boot_id=='1234abcd'
         future.result(timeout=3)

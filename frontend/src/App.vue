@@ -35,15 +35,21 @@ const menus = computed(() =>
 const REFRESH_INTERVAL_MS = 3000
 
 let timer = null
+let mounted = true
 
-onMounted(async () => {
+async function poll() {
   await store.refreshAll()
+  if (mounted) timer = setTimeout(poll, REFRESH_INTERVAL_MS)
+}
+
+onMounted(() => {
   store.startRealtime()
-  timer = setInterval(() => store.refreshAll(), REFRESH_INTERVAL_MS)
+  poll()
 })
 
 onUnmounted(() => {
-  clearInterval(timer)
+  mounted = false
+  clearTimeout(timer)
   store.stopRealtime()
 })
 </script>

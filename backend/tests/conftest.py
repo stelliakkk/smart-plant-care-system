@@ -33,6 +33,8 @@ from pathlib import Path
 os.environ["MQTT_DISABLED"] = "1"
 os.environ["MQTT_CLIENT_ID"] = "plant-care-backend-pytest"
 _test_storage = tempfile.TemporaryDirectory(prefix="plant-care-tests-")
+os.environ["ACCESS_FILE"] = str(Path(_test_storage.name) / "access.local.json")
+os.environ["CAMERA_IP"] = "192.168.4.20"
 os.environ["DATABASE_URL"] = "sqlite:///" + (Path(_test_storage.name) / "test.db").as_posix()
 os.environ["IMAGE_STORAGE_DIR"] = str(Path(_test_storage.name) / "images")
 os.environ["VISION_INTERVAL_SEC"] = "0"

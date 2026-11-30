@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import delete
-from fastapi.testclient import TestClient
+from tests.client import operator_client
 from app.main import app
 from app.db.models import AutomationState, ActuatorCommand
 from app.db.session import init_db, SessionLocal
@@ -28,7 +28,7 @@ def setup(monkeypatch):
     ds._status_cache.clear()
 
 def policy(**values):
-    with cs._lock,SessionLocal() as db:
+    with cs.control_lock,SessionLocal() as db:
         row,state=auto._load(db);state.update(values);auto._save(db,row,state)
 
 def photo(i, pest='detected', **kwargs):
@@ -156,7 +156,7 @@ def test_mode_sync_dedupes_pending(setup):
     assert len(setup)==1 and setup[0]['action']=='auto_on'
 
 def test_api_modes_stop_all_and_invalid_input(setup):
-    with TestClient(app) as client:
+    with operator_client(app) as client:
         assert client.post('/api/device/automation',json={'actuator':'unknown','enabled':True}).status_code==422
         assert client.post('/api/device/automation',json={'actuator':'spray','enabled':'true'}).status_code==422
         assert client.post('/api/device/automation',json={'actuator':'spray','enabled':True}).status_code==200

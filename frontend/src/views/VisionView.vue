@@ -1,7 +1,8 @@
 <script setup>
 import { useRoute } from 'vue-router'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue'
 import { analyzeNow, fetchCameraStatus, fetchLatestVision, fetchVisionHistory, fetchVisionRecord, imageUrl } from '@/api/vision'
+const role = inject('accessRole')
 const route=useRoute()
 const camera = ref(null)
 const latest = ref(null)
@@ -85,7 +86,7 @@ onBeforeUnmount(() => { disposed = true; clearInterval(timer) })
       <div v-else class="placeholder">{{ shown ? (states[shown.status] || '暂无照片') : '暂无照片，可点击下方按钮拍摄' }}</div>
       <p class="hint">相机：{{ camera?.online ? '在线' : '离线' }} · {{ busy ? '任务执行中' : '等待拍摄' }}</p>
       <p v-if="shown" class="hint">{{ new Date(shown.ts).toLocaleString() }}<template v-if="shown.image_url"> · {{ shown.width }} × {{ shown.height }} · {{ Math.round(shown.byte_size / 1024) }} KB</template></p>
-      <button class="primary" :disabled="submitting || busy || !camera?.online" @click="run">{{ busy || submitting ? '拍摄分析中…' : '立即抓拍并分析' }}</button>
+      <button class="primary" :disabled="role !== 'operator' || submitting || busy || !camera?.online" @click="run">{{ busy || submitting ? '拍摄分析中…' : '立即抓拍并分析' }}</button>
       <button v-if="selected" style="margin-left:12px" @click="selected = null">返回最新照片</button>
     </div>
     <div class="card">

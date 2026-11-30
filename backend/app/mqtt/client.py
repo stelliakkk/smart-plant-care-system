@@ -63,6 +63,7 @@ class MqttClient:
         self._connected = False
         self._lock = threading.Lock()
         # topic -> 处理函数列表
+        self._subscription_qos: dict[str, int] = {}
         self._handlers: dict[str, list[MessageHandler]] = {}
         # 收上来但还没处理的消息: (topic, payload)
         self._pending: deque[tuple[str, dict[str, Any]]] = deque(maxlen=2000)
@@ -103,7 +104,10 @@ class MqttClient:
                 client_id=settings.mqtt_client_id,
                 clean_session=True,
             )
-            if settings.mqtt_username:
+            if settings.plant_local_broker or not settings.mqtt_username:
+                from app.core.access import credentials
+                self._client.username_pw_set("backend", credentials()["backend"])
+            else:
                 self._client.username_pw_set(
                     settings.mqtt_username, settings.mqtt_password
                 )
@@ -211,7 +215,7 @@ class MqttClient:
             return
         try:
             for topic in self._handlers:
-                result, _ = self._client.subscribe(topic, qos=0)
+                result, _ = self._client.subscribe(topic, qos=self._subscription_qos[topic])
                 if result == mqtt.MQTT_ERR_SUCCESS:
                     logger.info("重新订阅成功: %s", topic)
                 else:
@@ -247,7 +251,7 @@ class MqttClient:
             # 重连之后必须重新订阅 —— 这点最容易漏,
             # 漏了就会出现"连上了却收不到数据"的怪现象
             for topic in self._handlers:
-                client.subscribe(topic, qos=0)
+                client.subscribe(topic, qos=self._subscription_qos[topic])
                 logger.info("已订阅上行主题: %s", topic)
         except Exception as exc:
             logger.error("MQTT on_connect 处理异常: %s", exc)
@@ -284,11 +288,14 @@ class MqttClient:
             # 绝不能让它冒泡到 paho 的网络线程
             logger.error("MQTT on_message 处理异常: %s", exc)
 
-    def subscribe(self, topic: str, handler: MessageHandler) -> None:
+    def subscribe(self, topic: str, handler: MessageHandler, qos: int = 0) -> None:
         """注册某主题的处理函数(只在内存里登记)。"""
-        self._handlers.setdefault(topic, []).append(handler)
+        self._subscription_qos[topic] = qos
+        handlers = self._handlers.setdefault(topic, [])
+        if handler not in handlers:
+            handlers.append(handler)
         if self.connected and self._client is not None:
-            self._client.subscribe(topic, qos=0)
+            self._client.subscribe(topic, qos=self._subscription_qos[topic])
 
     def pop_pending(self) -> list[tuple[str, dict[str, Any]]]:
         """取走当前排队的所有消息(调用方负责处理)。"""

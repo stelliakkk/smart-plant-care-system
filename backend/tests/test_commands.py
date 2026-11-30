@@ -1,7 +1,7 @@
 """Command lifecycle tests use isolated storage and mocked MQTT, never real outputs."""
 from datetime import datetime, timedelta
 import pytest
-from fastapi.testclient import TestClient
+from tests.client import operator_client
 from sqlalchemy import delete
 from app.main import app, _on_status
 from app.config import settings
@@ -90,7 +90,7 @@ def test_publish_failure_persists_failure(ready,monkeypatch):
     assert cs.history()[0]['result']=='failed'
 
 def test_status_contract_and_api_stop_all(ready):
-    with TestClient(app) as client:
+    with operator_client(app) as client:
         ds.mark_seen(settings.device_id,uptime_s=100,boot_id='1234abcd',control_ready=True)
         response=client.post('/api/device/command',json=dict(actuator='pump',action='on',duration_ms=1000))
         assert response.status_code==200 and response.json()['sent']
@@ -105,3 +105,23 @@ def test_status_marks_firmware_capability():
                 boot_id='1234abcd',control_ready=True,actuators={'pump':True}))
     status=ds.get_status()
     assert status.control_ready and status.actuators['pump']
+
+
+def test_light_delays_follow_board_ack_and_heartbeat(ready):
+    client = operator_client(app)
+    url = "/api/device/light-delays"
+    values = {"low_sec": 1, "high_sec": 3600}
+    assert not client.post(url, json=values).json()["sent"]
+    ds.mark_seen(settings.device_id, automation={}, automation_ready=True,
+                 timed_pumps_ready=True, low_sec=10, high_sec=30)
+    assert client.post(url, json={**values, "low_sec": 0}).status_code == 422
+    record = client.post(url, json=values).json()
+    assert record["sent"]
+    _, packet, qos = ready.pop()
+    assert qos == 1 and packet["action"] == "light_delays"
+    assert (packet["low_sec"], packet["high_sec"]) == (1, 3600)
+    ack(record, "done")
+    assert cs.history()[0]["result"] == "done"
+    assert client.get("/api/device/status").json()["light_delays"]["low_sec"] == 10
+    ds.mark_seen(settings.device_id, timed_pumps_ready=True, **values)
+    assert client.get("/api/device/status").json()["light_delays"] == values

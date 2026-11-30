@@ -13,7 +13,7 @@
 import uuid
 
 import pytest
-from fastapi.testclient import TestClient
+from tests.client import operator_client
 
 from app.main import app
 from app.db.models import CameraFrame
@@ -36,7 +36,7 @@ def _uid(tag: str) -> str:
 @pytest.fixture(scope="module")
 def client():
     # 用 with 才会触发 lifespan(启动/关闭钩子), 与真实运行一致
-    with TestClient(app) as c:
+    with operator_client(app) as c:
         yield c
 
 

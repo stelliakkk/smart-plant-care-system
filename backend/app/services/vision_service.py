@@ -10,9 +10,9 @@ import httpx
 from PIL import Image
 from pydantic import BaseModel, Field
 from typing import Literal
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, update
 from app.config import settings
-from app.db.models import CameraFrame, VisionRecord
+from app.db.models import CameraFrame, VisionRecord, VisionSequence
 from app.db.session import SessionLocal
 from app.services import camera_service, device_service
 
@@ -95,7 +95,7 @@ def capture_image():
     if not device_service.get_status(settings.camera_device_id).online or not endpoint.snapshot_url:
         raise RuntimeError('相机离线或尚未公布拍照地址，请检查 CAM 的 Wi-Fi 和 MQTT')
     with httpx.Client(timeout=settings.camera_http_timeout_sec, trust_env=False) as client:
-        with client.stream('GET', endpoint.snapshot_url) as response:
+        with client.stream('GET', endpoint.snapshot_url, headers=camera_service.capture_headers()) as response:
             response.raise_for_status()
             if response.headers.get('content-type','').split(';')[0] != 'image/jpeg':
                 raise RuntimeError('相机未返回 JPEG 图片')
@@ -106,7 +106,7 @@ def capture_image():
                     raise RuntimeError('相机图片超过 8 MB 限制')
                 chunks.append(chunk)
     content = b''.join(chunks)
-    with Image.open(io.BytesIO(content)) as image:
+    with Image.open(io.BytesIO(content), formats=('JPEG',)) as image:
         if image.format != 'JPEG' or image.width * image.height > 2_000_000:
             raise RuntimeError('相机图片格式或尺寸无效')
         width, height = image.size
@@ -139,7 +139,9 @@ def analyze_image(path):
 
 def _pipeline(source):
     with SessionLocal() as db:
-        row = VisionRecord(device_id=settings.camera_device_id, model=settings.deepseek_model)
+        photo_id = db.scalar(update(VisionSequence).where(VisionSequence.name == "photos")
+                             .values(last_id=VisionSequence.last_id + 1).returning(VisionSequence.last_id))
+        row = VisionRecord(id=photo_id, device_id=settings.camera_device_id, model=settings.deepseek_model)
         details = dict(status='capturing', source=source, error='', result=None)
         row.raw_response = json.dumps(details, ensure_ascii=False)
         db.add(row)

@@ -28,6 +28,10 @@ typedef struct {
     float soil_ec;         /* 土壤盐分 mS/cm (未接传感器时填 NAN) */
     float temperature;     /* 环境温度 °C   (未接传感器时填 NAN) */
     float light_lux;       /* 光照强度 lux  */
+    float salinity_raw;    /* ADC raw；NAN表示无读数 */
+    float salinity_mv;     /* mV；不是EC */
+    const char *salinity_status;
+    const char *temperature_status;
 } telemetry_sample_t;
 
 /**
@@ -42,7 +46,7 @@ typedef struct {
  *
  * @return ESP_OK 成功(只代表"开始连了", 不代表已连上)
  */
-esp_err_t mqtt_report_init(const char *broker_uri, const char *device_id);
+esp_err_t mqtt_report_init(const char *broker_uri, const char *device_id, const char *password);
 
 /**
  * @brief 上报一次传感器数据 (主题 plant/{device_id}/telemetry, QoS 0)

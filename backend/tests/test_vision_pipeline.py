@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 import httpx
 import pytest
 from PIL import Image
-from fastapi.testclient import TestClient
+from tests.client import operator_client
 from sqlalchemy import delete
 from app.main import app
 from app.config import settings
@@ -27,7 +27,7 @@ def isolated_records():
 def mocked_http(monkeypatch):
     buffer = io.BytesIO()
     Image.new('RGB', (1600,1200), (20,120,40)).save(buffer,format='JPEG')
-    camera_service.update_from_status({'device_id':'cam01','stream_url':'','snapshot_url':'http://camera/capture'})
+    camera_service.update_from_status({'device_id':'cam01','stream_url':'','snapshot_url':'http://192.168.4.20/capture'})
     device_service.mark_seen('cam01')
     monkeypatch.setattr(settings, 'deepseek_api_key', 'test-only-key')
     monkeypatch.setattr(settings, 'deepseek_base_url', 'https://provider')
@@ -35,7 +35,7 @@ def mocked_http(monkeypatch):
     calls = []
     def handle(request):
         calls.append(request)
-        if request.url.host == 'camera':
+        if request.url.host == '192.168.4.20':
             return httpx.Response(200,headers={'content-type':'image/jpeg'},content=buffer.getvalue())
         if outcome['status'] != 200:
             return httpx.Response(outcome['status'],text='sensitive-provider-error')
@@ -54,7 +54,7 @@ def test_high_resolution_capture_analysis_and_api_history(mocked_http):
     payload = json.loads(calls[1].content)
     assert payload['messages'][0]['content'][1]['image_url']['url'].startswith('data:image/jpeg;base64,')
     assert calls[1].headers['Authorization'] == 'Bearer test-only-key'
-    with TestClient(app) as client:
+    with operator_client(app) as client:
         latest = client.get('/api/vision/latest').json()
         assert latest['data']['id'] == record['id']
         assert client.get(record['image_url']).headers['content-type'] == 'image/jpeg'
@@ -69,7 +69,7 @@ def test_pest_fields_and_scheduled_policy_hook(mocked_http,monkeypatch):
     record=vs.run_once()
     assert record['status']=='done' and record['result']['pest_status']=='detected'
     assert evaluated[0]['id']==record['id'] and evaluated[0]['source']=='scheduled'
-    with TestClient(app) as client:
+    with operator_client(app) as client:
         assert client.get('/api/vision/record/'+str(record['id'])).json()['id']==record['id']
         assert client.get('/api/vision/record/99999999').status_code==404
 
@@ -102,7 +102,7 @@ def test_invalid_analysis_is_not_presented_as_success(mocked_http):
 def test_offline_does_not_call_provider_or_store_photo():
     row = vs.run_once()
     assert row['status'] == 'error' and not row['image_url']
-    with TestClient(app) as client:
+    with operator_client(app) as client:
         assert client.post('/api/vision/analyze').status_code == 503
 
 def test_manual_and_scheduled_jobs_cannot_overlap(monkeypatch):
@@ -117,7 +117,7 @@ def test_manual_and_scheduled_jobs_cannot_overlap(monkeypatch):
     try:
         assert not vs.submit()
         assert vs.run_once() is None
-        with TestClient(app) as client:
+        with operator_client(app) as client:
             device_service.mark_seen('cam01')
             assert client.post('/api/vision/analyze').status_code == 409
     finally:
@@ -143,7 +143,7 @@ def test_retention_removes_old_files_and_rows_but_preserves_recent():
 
 
 def test_manual_endpoint_returns_202_and_result_is_persisted(mocked_http):
-    with TestClient(app) as client:
+    with operator_client(app) as client:
         device_service.mark_seen('cam01')
         response = client.post('/api/vision/analyze')
         assert response.status_code == 202 and response.json()['accepted']

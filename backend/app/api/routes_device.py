@@ -9,7 +9,7 @@ import logging
 
 from fastapi import APIRouter, Query, HTTPException
 
-from app.schemas.device import CommandRequest, DeviceStatus
+from app.schemas.device import CommandRequest, DeviceStatus, LightDelays, LightDelayCommand
 from app.services import device_service, command_service
 
 logger = logging.getLogger(__name__)
@@ -41,11 +41,7 @@ def control_log(limit: int = Query(30, ge=1, le=100)):
 
 @router.post("/emergency-stop", summary="向四路输出发送关闭指令")
 def emergency_stop():
-    with command_service._lock:
-        for name in automation_service.MODE_KEYS: automation_service.pause_manual(name)
-        results = [command_service.submit(CommandRequest(actuator=name, action="off"))
-                   for name in ("pump", "fertilizer", "spray", "grow_light")]
-    return {"sent": all(result["sent"] for result in results), "commands": results}
+    return command_service.stop_all()
 
 
 
@@ -65,6 +61,11 @@ def automation_status():
 def automation_mode(request: ModeRequest):
     try: return automation_service.configure(request.actuator, request.enabled)
     except ValueError as exc: raise HTTPException(400,str(exc)) from None
+
+@router.post('/light-delays')
+def light_delays(request: LightDelays):
+    return command_service.submit(LightDelayCommand(**request.model_dump()), internal=True)
+
 
 class PumpScheduleRequest(BaseModel):
     actuator: Literal['pump','fertilizer']

@@ -65,6 +65,12 @@ extern "C" {
 #define LOCAL_WIFI_PASSWORD        "CHANGE_ME"
 #define LOCAL_MQTT_BROKER_URI      "mqtt://192.168.1.100:1883"
 #endif
+#if __has_include("generated_access.h")
+#include "generated_access.h"
+#endif
+#ifndef LOCAL_MQTT_PASSWORD
+#define LOCAL_MQTT_PASSWORD ""
+#endif
 #ifndef ACTIVE_NETWORK_PROFILE
 #define ACTIVE_NETWORK_PROFILE     "unconfigured"
 #endif

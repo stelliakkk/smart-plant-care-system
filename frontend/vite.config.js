@@ -12,7 +12,7 @@ import { fileURLToPath, URL } from 'node:url'
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 
-const BACKEND = 'http://127.0.0.1:8000'
+const BACKEND = process.env.PLANT_BACKEND_URL || 'http://127.0.0.1:8000'
 
 export default defineConfig({
   plugins: [vue()],
@@ -27,12 +27,14 @@ export default defineConfig({
   server: {
     port: 5173,
     // 方便用局域网 IP 访问(手机测试)
-    host: true,
+    host: '127.0.0.1',
+    strictPort: true,
+    fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/access.local.json*', '**/generated_access.h', '**/generated_network_config.h', '**/network_profiles.local.json'] },
     proxy: {
       '/api': { target: BACKEND, changeOrigin: true },
       '/images': { target: BACKEND, changeOrigin: true },
       // WebSocket 要单独写 ws: true
-      '/ws': { target: BACKEND, ws: true, changeOrigin: true },
+      '/ws': { target: BACKEND, ws: true, changeOrigin: false },
     },
   },
 })

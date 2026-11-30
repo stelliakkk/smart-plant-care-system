@@ -13,13 +13,15 @@
 =====================================================================
 """
 import logging
+from pathlib import Path
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 
 from app.api import routes_device, routes_health, routes_telemetry, routes_vision, ws
+from app.api.access import AccessMiddleware, router as access_router
 from app.config import settings
 from app.core.logging import setup_logging
 from app.db.session import init_db
@@ -45,6 +47,8 @@ def _on_telemetry(topic: str, data: dict) -> None:
         return
 
     try:
+        if topic != topics.topic_telemetry(payload.device_id):
+            return
         telemetry_service.save_reading(payload)
         device_service.mark_seen(payload.device_id)
     except Exception:
@@ -52,6 +56,13 @@ def _on_telemetry(topic: str, data: dict) -> None:
 
     # TODO(阶段 2): 通过 ws.manager 把新数据推给前端
     # TODO(阶段 4): 交给 control_service 做阈值闭环决策
+
+
+def _on_simulated(topic: str, data: dict) -> None:
+    from app.schemas.telemetry import TelemetryPayload
+    from app.services.telemetry_service import save_reading
+    if topic == f"plant/{settings.device_id}/simulated" and isinstance(data, dict):
+        save_reading(TelemetryPayload.model_validate({**data, "device_id": settings.device_id, "data_source": "simulated"}))
 
 
 def _on_status(topic: str, data: dict) -> None:
@@ -62,18 +73,22 @@ def _on_status(topic: str, data: dict) -> None:
         from app.services import camera_service
 
         from app.services import command_service
-        with command_service._lock:
+        with command_service.control_lock:
+            identity = data.get("device_id")
+            if identity not in (settings.device_id, settings.camera_device_id) or topic != topics.topic_status(identity):
+                return
             previous_boot = device_service.get_status(settings.device_id).boot_id
             device_service.mark_seen(
                 device_id=data.get("device_id", settings.device_id),
                 rssi=data.get("rssi"),
                 uptime_s=data.get("uptime_s"),
-                fault=data.get("fault", ""),
+                fault=data.get("fault"),
                 boot_id=data.get("boot_id", ""),
                 control_ready=data.get("control_ready", False),
                 actuators=data.get("actuators"),
                 automation=data.get("automation"),
                 automation_ready=data.get("automation_ready", False),
+                low_sec=data.get("low_sec"), high_sec=data.get("high_sec"),
                 timed_pumps_ready=data.get("timed_pumps_ready", False),
                 light_lux=data.get("light_lux"),
                 light_fault=data.get("light_fault", ""),
@@ -94,10 +109,11 @@ def _wire_mqtt_handlers() -> None:
     edge_id = settings.device_id
     cam_id = settings.camera_device_id
     mqtt_client.subscribe(topics.topic_telemetry(edge_id), _on_telemetry)
+    mqtt_client.subscribe(f'plant/{edge_id}/simulated', _on_simulated)
     mqtt_client.subscribe(topics.topic_status(edge_id), _on_status)
     mqtt_client.subscribe(topics.topic_status(cam_id), _on_status)
     from app.services import command_service
-    mqtt_client.subscribe(topics.topic_command_ack(edge_id), command_service.acknowledge)
+    mqtt_client.subscribe(topics.topic_command_ack(edge_id), command_service.acknowledge, qos=1)
     logger.info("MQTT 处理函数已注册 (edge=%s, camera=%s)", edge_id, cam_id)
 
 
@@ -136,6 +152,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.include_router(access_router)
+app.add_middleware(AccessMiddleware)
+
 # 前端跑在 5173 端口, 和后端不同源, 必须放行跨域
 app.add_middleware(
     CORSMiddleware,
@@ -155,7 +174,15 @@ app.include_router(routes_vision.router, prefix="/api")
 app.include_router(ws.router, tags=["websocket"])
 
 # 抓拍图片的静态访问: http://127.0.0.1:8000/images/xxx.jpg
-app.mount("/images", StaticFiles(directory=str(settings.image_dir)), name="images")
+@app.get("/images/{name}", include_in_schema=False)
+def photo(name: str):
+    directory = settings.image_dir.resolve()
+    if Path(name).name != name or Path(name).suffix.lower() not in {".jpg", ".jpeg"} or ":" in name:
+        raise HTTPException(404)
+    path = (directory / name).resolve()
+    if path.parent != directory or not path.is_file():
+        raise HTTPException(404)
+    return FileResponse(path, media_type="image/jpeg")
 
 
 if __name__ == "__main__":

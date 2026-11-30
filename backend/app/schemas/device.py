@@ -40,6 +40,16 @@ class CommandRequest(BaseModel):
     )
 
 
+class LightDelays(BaseModel):
+    low_sec: StrictInt = Field(ge=1, le=3600)
+    high_sec: StrictInt = Field(ge=1, le=3600)
+
+
+class LightDelayCommand(CommandRequest, LightDelays):
+    actuator: Literal[ActuatorName.GROW_LIGHT] = ActuatorName.GROW_LIGHT
+    action: Literal["light_delays"] = "light_delays"
+
+
 class CommandAck(BaseModel):
     """边缘端 -> 后端 的执行回执。"""
 
@@ -64,6 +74,7 @@ class DeviceStatus(BaseModel):
     control_ready: bool = False
     actuators: dict[str, bool] = Field(default_factory=dict)
     automation_ready: bool = False
+    light_delays: LightDelays | None = None
     timed_pumps_ready: bool = False
     automation: dict[str, bool] = Field(default_factory=dict)
     light_lux: float | None = None

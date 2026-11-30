@@ -35,15 +35,16 @@ export const useDeviceStore = defineStore('device', () => {
   async function refreshAll() {
     try {
       health.value = await fetchHealth()
-      status.value = await fetchStatus()
-      const res = await fetchLatest()
-      latest.value = res.available ? res.data : null
-      lastError.value = ''
-    } catch (e) {
+    } catch {
       health.value = null
       status.value = null
-      lastError.value = '连接不上后端服务, 请确认 uvicorn 已启动'
+      lastError.value = '无法连接后端服务'
+      return
     }
+    const [device, telemetry] = await Promise.allSettled([fetchStatus(), fetchLatest()])
+    status.value = device.status === 'fulfilled' ? device.value : null
+    latest.value = telemetry.status === 'fulfilled' && telemetry.value.available ? telemetry.value.data : null
+    lastError.value = telemetry.status === 'rejected' ? '遥测读取失败' : ''
   }
 
   // ---------------- 实时推送 ----------------

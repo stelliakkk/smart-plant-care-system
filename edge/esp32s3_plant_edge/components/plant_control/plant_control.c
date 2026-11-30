@@ -16,7 +16,7 @@
 #include "wifi_sta.h"
 
 static const char *names[] = {"pump","fertilizer","spray","grow_light"};
-typedef struct { char id[33]; int actuator; bool on; int mode; bool automatic; uint32_t duration; int64_t expires; } command_t;
+typedef struct { char id[33]; int actuator; bool on; int mode; bool automatic; uint32_t duration; int64_t expires; uint16_t low_sec, high_sec; uint64_t sequence; } command_t;
 typedef struct { char id[33]; int actuator; char result[16]; char reason[80]; int64_t expires; } receipt_t;
 static QueueHandle_t queue;
 static plant_control_ack_fn publish_ack;
@@ -29,6 +29,7 @@ static char active_ids[4][33];
 static receipt_t receipts[64];
 static bool automatic_modes[4];
 static float light_value = NAN;
+static uint16_t low_delay_sec = 10, high_delay_sec = 30;
 static int64_t light_sample_at, light_valid_at, low_since, high_since;
 static bool sensor_fault = true;
 
@@ -44,6 +45,11 @@ static esp_err_t save_mode(int i, bool enabled) {
 
 
 static portMUX_TYPE state_mux = portMUX_INITIALIZER_UNLOCKED;
+/* Each output has a reserved stop slot, independent of normal queue capacity. */
+static command_t priority_stop[4];
+static uint64_t received_sequence;
+static uint64_t stopped_sequence[4]; /* Worker-owned cancellation barrier. */
+
 static int64_t now_ms(void) { return esp_timer_get_time()/1000; }
 
 static void emit(const receipt_t *r) {
@@ -98,10 +104,37 @@ static void apply(const command_t *cmd) {
     int i=cmd->actuator;
     receipt_t *slot=NULL;
     for(size_t n=0;n<64;n++) if(!receipts[n].id[0] || (receipts[n].expires<now_ms() && strcmp(receipts[n].result,"running"))) {slot=&receipts[n];break;}
-    if(!slot && (cmd->on || cmd->mode==1)) {acknowledge(cmd->id,i,"rejected","dedupe_capacity");return;}
+    if(!slot && (cmd->on || cmd->mode==1 || cmd->low_sec)) {acknowledge(cmd->id,i,"rejected","dedupe_capacity");return;}
     if(slot) {memset(slot,0,sizeof(*slot));strlcpy(slot->id,cmd->id,sizeof(slot->id));slot->expires=cmd->expires;}
     if(!atomic_load(&connected) || !wifi_sta_is_connected() || atomic_load(&stop_requested)) {acknowledge(cmd->id,i,"rejected","mqtt_disconnected");return;}
     if(cmd->expires < now_ms() || cmd->expires > now_ms()+20000) {acknowledge(cmd->id,i,"rejected","command_expired");return;}
+    if (cmd->sequence < stopped_sequence[i]) {
+        acknowledge(cmd->id, i, "rejected", "superseded_by_stop");
+        return;
+    }
+    if (cmd->low_sec) {
+        nvs_handle_t handle;
+        esp_err_t err = nvs_open("automation", NVS_READWRITE, &handle);
+        if (err == ESP_OK) {
+            uint32_t pair = ((uint32_t)cmd->low_sec << 16) | cmd->high_sec;
+            err = nvs_set_u32(handle, "light_delays", pair);
+            if (err == ESP_OK) err = nvs_commit(handle);
+            nvs_close(handle);
+        }
+        if (err == ESP_OK) {
+            portENTER_CRITICAL(&state_mux);
+            low_delay_sec = cmd->low_sec;
+            high_delay_sec = cmd->high_sec;
+            portEXIT_CRITICAL(&state_mux);
+            low_since = high_since = 0;
+        }
+        acknowledge(cmd->id, i, err == ESP_OK ? "done" : "failed",
+                    err == ESP_OK ? "light_delays_saved" : "light_delays_failed");
+        return;
+    }
+    if (!cmd->on && !cmd->mode && !cmd->automatic) {
+        stopped_sequence[i] = cmd->sequence;
+    }
     if(cmd->mode) {
         if(cmd->automatic || cmd->duration) {acknowledge(cmd->id,i,"rejected","invalid_mode");return;}
         bool enabled=cmd->mode==1;
@@ -153,14 +186,24 @@ static void automatic_light(void) {
     if(!isfinite(lux) || lux<0 || time-sampled>3000) {low_since=high_since=0;return;}
     if(lux<100) {
         high_since=0;if(!low_since)low_since=time;
-        if(!outputs[3] && !pending_stop[3] && time-low_since>=10000 && output(3,true)==ESP_OK) {
+        if(!outputs[3] && !pending_stop[3] && time-low_since>=1000LL*low_delay_sec && output(3,true)==ESP_OK) {
             portENTER_CRITICAL(&state_mux);outputs[3]=true;portEXIT_CRITICAL(&state_mux);
         }
     } else if(lux>300) {
         low_since=0;if(!high_since)high_since=time;
-        if(outputs[3] && time-high_since>=30000)stop(3,"light_sufficient");
+        if(outputs[3] && time-high_since>=1000LL*high_delay_sec)stop(3,"light_sufficient");
     } else low_since=high_since=0;
 }
+static void process_priority_stops(void) {
+    for (int i = 0; i < 4; ++i) {
+        portENTER_CRITICAL(&state_mux);
+        command_t stop_cmd = priority_stop[i];
+        priority_stop[i].id[0] = 0;
+        portEXIT_CRITICAL(&state_mux);
+        if (stop_cmd.id[0]) apply(&stop_cmd);
+    }
+}
+
 static void worker(void *arg) {
     (void)arg;
     while(true) {
@@ -170,11 +213,15 @@ static void worker(void *arg) {
             while(xQueueReceive(queue,&discarded,0)==pdTRUE) acknowledge(discarded.id,discarded.actuator,"rejected","mqtt_disconnected");
         }
         for(int i=0;i<4;i++) if(pending_stop[i])stop(i,"stop_retry");
+        process_priority_stops();
         automatic_light();
         int64_t time=now_ms();
         for(int i=0;i<4;i++) if(stop_at[i] && time>=stop_at[i]) stop(i,"duration_elapsed");
         command_t command;
-        if(xQueueReceive(queue,&command,pdMS_TO_TICKS(20))==pdTRUE) apply(&command);
+        if (xQueueReceive(queue, &command, pdMS_TO_TICKS(20)) == pdTRUE) {
+            process_priority_stops();
+            apply(&command);
+        }
     }
 }
 esp_err_t plant_control_init(plant_control_ack_fn callback) {
@@ -182,6 +229,14 @@ esp_err_t plant_control_init(plant_control_ack_fn callback) {
     publish_ack=callback;
     nvs_handle_t handle;
     if(nvs_open("automation",NVS_READONLY,&handle)==ESP_OK) {
+        uint32_t pair;
+        if (nvs_get_u32(handle, "light_delays", &pair) == ESP_OK) {
+            uint16_t low = pair >> 16, high = pair & 0xffff;
+            if (low >= 1 && low <= 3600 && high >= 1 && high <= 3600) {
+                low_delay_sec = low;
+                high_delay_sec = high;
+            }
+        }
         for(int i=0;i<4;i++) {
             uint8_t value=0;
             if(nvs_get_u8(handle,mode_keys[i],&value)==ESP_OK)automatic_modes[i]=value==1;
@@ -211,20 +266,52 @@ void plant_control_receive(const char *json,size_t length,bool retained) {
        !cJSON_IsString(source)||(strcmp(source->valuestring,"manual") && strcmp(source->valuestring,"auto"))||!cJSON_IsNumber(dur)||!isfinite(dur->valuedouble)||
        dur->valuedouble<0||dur->valuedouble>600000||floor(dur->valuedouble)!=dur->valuedouble||
        !cJSON_IsNumber(expiry)||!isfinite(expiry->valuedouble)||expiry->valuedouble<0||expiry->valuedouble>9007199254740991.0||
-       (strcmp(action->valuestring,"on")&&strcmp(action->valuestring,"off")&&strcmp(action->valuestring,"auto_on")&&strcmp(action->valuestring,"auto_off"))) {cJSON_Delete(root);return;}
+       (strcmp(action->valuestring,"on")&&strcmp(action->valuestring,"off")&&strcmp(action->valuestring,"auto_on")&&strcmp(action->valuestring,"auto_off")&&strcmp(action->valuestring,"light_delays"))) {cJSON_Delete(root);return;}
     int index=-1; for(int i=0;i<4;i++) if(!strcmp(act->valuestring,names[i])) index=i;
     if(index>=0) {
         command_t command={.actuator=index,.mode=!strcmp(action->valuestring,"auto_on")?1:!strcmp(action->valuestring,"auto_off")?2:0,.automatic=!strcmp(source->valuestring,"auto"),.on=!strcmp(action->valuestring,"on"),.duration=(uint32_t)dur->valuedouble,.expires=(int64_t)expiry->valuedouble};
+        if (!strcmp(action->valuestring, "light_delays")) {
+            cJSON *low = cJSON_GetObjectItemCaseSensitive(root, "low_sec");
+            cJSON *high = cJSON_GetObjectItemCaseSensitive(root, "high_sec");
+            if (index != 3 || command.automatic || command.duration ||
+                !cJSON_IsNumber(low) || !cJSON_IsNumber(high) ||
+                low->valuedouble < 1 || low->valuedouble > 3600 || low->valuedouble != low->valueint ||
+                high->valuedouble < 1 || high->valuedouble > 3600 || high->valuedouble != high->valueint) {
+                cJSON_Delete(root);
+                return;
+            }
+            command.low_sec = low->valueint;
+            command.high_sec = high->valueint;
+        }
         strlcpy(command.id,id->valuestring,sizeof(command.id));
-        // A full queue drops the command; the backend reports lack of ACK as unknown.
-        xQueueSend(queue,&command,0);
+        const bool urgent = !command.low_sec && !command.on && !command.mode && !command.automatic;
+        bool occupied = false;
+        bool duplicate = false;
+        portENTER_CRITICAL(&state_mux);
+        command.sequence = ++received_sequence;
+        if (urgent) {
+            occupied = priority_stop[index].id[0] != 0;
+            duplicate = occupied && strcmp(priority_stop[index].id, command.id) == 0;
+            if (!occupied) priority_stop[index] = command;
+        }
+        portEXIT_CRITICAL(&state_mux);
+        if ((urgent && occupied && !duplicate) ||
+            (!urgent && xQueueSend(queue, &command, 0) != pdTRUE)) {
+            receipt_t rejection = {.actuator=index, .result="rejected"};
+            strlcpy(rejection.id, command.id, sizeof(rejection.id));
+            strlcpy(rejection.reason, urgent ? "stop_already_pending" : "queue_full", sizeof(rejection.reason));
+            emit(&rejection);
+        }
     }
     cJSON_Delete(root);
 }
 void plant_control_status(cJSON *root) {
+    uint16_t low, high;
     bool snapshot[4],modes[4],fault;float lux;
-    portENTER_CRITICAL(&state_mux); memcpy(snapshot,outputs,sizeof(snapshot));memcpy(modes,automatic_modes,sizeof(modes));lux=light_value;fault=sensor_fault; portEXIT_CRITICAL(&state_mux);
+    portENTER_CRITICAL(&state_mux); low=low_delay_sec;high=high_delay_sec; memcpy(snapshot,outputs,sizeof(snapshot));memcpy(modes,automatic_modes,sizeof(modes));lux=light_value;fault=sensor_fault; portEXIT_CRITICAL(&state_mux);
     cJSON_AddStringToObject(root,"boot_id",boot_id);
+    cJSON_AddNumberToObject(root,"low_sec",low);
+    cJSON_AddNumberToObject(root,"high_sec",high);
     cJSON_AddBoolToObject(root,"control_ready",queue!=NULL);
     cJSON_AddBoolToObject(root,"automation_ready",queue!=NULL);
     cJSON_AddBoolToObject(root,"timed_pumps_ready",queue!=NULL);

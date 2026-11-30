@@ -57,6 +57,26 @@ def init_db() -> None:
                 "ALTER TABLE sensor_reading ADD COLUMN data_source VARCHAR(16) "
                 "NOT NULL DEFAULT 'unknown'"
             ))
+        additions = {
+            'salinity_raw': 'INTEGER',
+            'salinity_mv': 'INTEGER',
+            'salinity_status': "VARCHAR(24) NOT NULL DEFAULT 'unknown'",
+            'temperature_status': "VARCHAR(24) NOT NULL DEFAULT 'unknown'",
+            'ec_estimate': 'FLOAT',
+            'ec_reference_id': 'INTEGER',
+        }
+        for column, definition in additions.items():
+            if column not in columns:
+                connection.execute(text(f"ALTER TABLE sensor_reading ADD COLUMN {column} {definition}"))
+    # Seed before retention runs; old databases can already have an empty photo table.
+    from sqlalchemy import func, select
+    import json
+    with Session(engine) as db, db.begin():
+        if db.get(models.VisionSequence, "photos") is None:
+            highest = db.scalar(select(func.max(models.VisionRecord.id))) or 0
+            for state in db.scalars(select(models.AutomationState.data)):
+                highest = max(highest, json.loads(state).get("last_record", 0))
+            db.add(models.VisionSequence(name="photos", last_id=highest))
     logger.info("数据表就绪: %s", ", ".join(sorted(Base.metadata.tables.keys())))
 
 

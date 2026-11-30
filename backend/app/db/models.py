@@ -50,7 +50,23 @@ class SensorReading(Base):
     temperature: Mapped[float | None] = mapped_column(Float, nullable=True)    # 环境温度 °C
     light_lux: Mapped[float | None] = mapped_column(Float, nullable=True)      # 光照强度 lux
 
+    salinity_raw: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    salinity_mv: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    salinity_status: Mapped[str] = mapped_column(String(24), default="unknown", server_default="unknown")
+    temperature_status: Mapped[str] = mapped_column(String(24), default="unknown", server_default="unknown")
+    ec_estimate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ec_reference_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     __table_args__ = (Index("ix_sensor_device_ts", "device_id", "ts"),)
+
+
+class EcDemoReference(Base):
+    """人为设为1mS/cm的演示基准；不是实验标定。"""
+    __tablename__ = "ec_demo_reference"
+    device_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    reading_id: Mapped[int] = mapped_column(Integer)
+    voltage_mv: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 
 class ControlLog(Base):
@@ -73,6 +89,13 @@ class ControlLog(Base):
     # pending(已下发待确认) / done / rejected(被边缘端安全策略拒绝)
     result: Mapped[str] = mapped_column(String(16), default="pending")
     reason: Mapped[str] = mapped_column(Text, default="")
+
+
+class VisionSequence(Base):
+    """Highest photo ID ever allocated, including expired photographs."""
+    __tablename__ = "vision_sequence"
+    name: Mapped[str] = mapped_column(String(16), primary_key=True)
+    last_id: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class VisionRecord(Base):

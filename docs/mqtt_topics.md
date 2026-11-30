@@ -12,9 +12,9 @@
 
 ## 上行
 
-telemetry含device_id、soil_moisture、soil_ec、temperature、light_lux。缺测null；当前盐分/温度始终null，湿度是标定后的相对百分比，不是经实测验证的绝对含水量。
+telemetry含device_id、soil_moisture、soil_ec、temperature、light_lux，新增salinity_raw、salinity_mv、salinity_status和temperature_status。temperature上传实测值，缺测为null；soil_ec未标定保持null。盐分ADC原始值和mV是独立数据，不代表EC；湿度是标定后的相对百分比，不是绝对含水量。
 
-可选data_source取device/simulated/unknown；旧固件缺省按device保存。backend/scripts/sim_device.py显式发送simulated；后端网页模拟接口也强制标记simulated。unknown用于迁移前无来源信息的历史记录，不能推断为真实测量。模拟脚本仅用于遥测/在线状态展示，不模拟新版控制回执、自动模式或板端互锁；控制规则测试使用backend/tests下的隔离模拟。
+可选data_source取device/simulated/unknown；旧固件缺省按device保存。backend/scripts/sim_device.py显式发送simulated；后端网页模拟接口也强制标记simulated。unknown用于迁移前无来源信息的历史记录，不能推断为真实测量。模拟脚本仅用于模拟遥测展示，不模拟新版控制回执、自动模式或板端互锁；控制规则测试使用backend/tests下的隔离模拟。
 
 S3心跳含online、rssi、uptime_s、fault、boot_id、control_ready、actuators四路布尔；automation_ready、automation四路布尔、timed_pumps_ready、light_lux、light_fault。timed_pumps_ready缺失/false时后端禁止新的定时泵命令，但兼容旧固件原有功能。
 
@@ -44,4 +44,8 @@ running=驱动设置开启；done=关闭或模式改变完成；rejected=明确�
 
 ## 联调
 
-查看上行可用mosquitto_sub -h 127.0.0.1 -t "plant/#" -v。实际控制通过网页/API，不使用旧缺少command_id/boot_id/期限的示例报文。若两板MQTT超时，先核对电脑WLAN实际IP、固件内broker地址、监听1883与防火墙；网络头文件生成后需重新编译烧录才生效。
+开发 broker 拒绝匿名访问，按角色和确切主题授权。实际控制通过网页/API，不使用旧缺少command_id/boot_id/期限的示例报文。若两板MQTT超时，先核对电脑WLAN实际IP、固件内broker地址、监听1883与防火墙；网络头文件生成后需重新编译烧录才生效。
+
+## 身份与主题权限
+
+backend 订阅 S3 遥测、状态、回执、CAM 状态和模拟遥测，仅向 S3 命令主题发布。edge 仅订阅本机命令，发布本机遥测、状态和回执。camera 仅发布本机状态。simulator 仅发布 `plant/{device_id}/simulated`。回执订阅与发布均使用 QoS 1。内置 broker 根据认证连接更新 CAM 抓拍目标，设备网页凭据与 MQTT 凭据分别生成。

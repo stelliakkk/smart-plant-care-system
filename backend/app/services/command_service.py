@@ -10,7 +10,7 @@ from app.mqtt import topics
 from app.mqtt.client import mqtt_client
 from app.services import device_service
 
-_lock = threading.RLock()
+control_lock = threading.RLock()
 TERMINAL = {'done','rejected','failed','timeout'}
 
 def serialize(row):
@@ -37,8 +37,15 @@ def _expire(db):
     from app.services import automation_service
     for command_id,reason in expired_sprays: automation_service.spray_ack(command_id,'timeout',reason)
 
+def stop_all():
+    from app.schemas.device import CommandRequest
+    with control_lock:
+        results = [submit(CommandRequest(actuator=name, action="off"))
+                   for name in ("pump", "fertilizer", "spray", "grow_light")]
+    return {"sent": all(item["sent"] for item in results), "commands": results}
+
 def submit(cmd, device_id=None, *, internal=False):
-    with _lock:
+    with control_lock:
         return _submit(cmd, device_id, internal=internal)
 
 def _submit(cmd, device_id=None, *, internal=False):
@@ -51,6 +58,7 @@ def _submit(cmd, device_id=None, *, internal=False):
     if device_id != settings.device_id: reason='只允许控制配置的 S3 设备'
     elif cmd.source != 'manual' and not internal: reason='自动指令仅允许由后端规则生成'
     elif cmd.action in ('auto_on','auto_off') and not internal: reason='请使用自动模式接口'
+    elif cmd.action == "light_delays" and status.light_delays is None: reason="请先烧录支持补光延时设置的 S3 固件"
     elif internal and not status.automation_ready: reason='请先更新 S3 自动控制固件'
     elif not status.online or not mqtt_client.connected: reason='S3 或 MQTT 离线'
     elif not status.control_ready or not status.boot_id: reason='当前 S3 固件未启用网页控制，请先烧录新版固件'
@@ -87,12 +95,13 @@ def _submit(cmd, device_id=None, *, internal=False):
     if reason: return dict(sent=False,reason=reason,command=cmd.model_dump(mode='json'),device_id=device_id)
     duration = cmd.duration_ms if cmd.action == 'on' else 0
     command_id=uuid.uuid4().hex
-    seen = device_service._uptime_seen.get(device_id, datetime.now())
-    uptime_ms=int(((status.uptime_s or 0)+(datetime.now()-seen).total_seconds())*1000)
+    uptime_ms = device_service.estimated_uptime_ms(status)
     payload=dict(command_id=command_id,boot_id=status.boot_id,actuator=cmd.actuator.value,
                  action=cmd.action,duration_ms=duration,source=cmd.source,deadline_uptime_ms=uptime_ms+15000)
+    if cmd.action == "light_delays":
+        payload.update(low_sec=cmd.low_sec, high_sec=cmd.high_sec)
     # Commit before publishing: a fast board ACK must always find its record.
-    with _lock, SessionLocal() as db:
+    with control_lock, SessionLocal() as db:
         row=ActuatorCommand(command_id=command_id,device_id=device_id,boot_id=status.boot_id,
                             actuator=cmd.actuator.value,action=cmd.action,duration_ms=duration)
         db.add(row); db.commit()
@@ -115,7 +124,7 @@ def acknowledge(topic, data):
     command_id=data.get('command_id')
     result=data.get('result')
     if not isinstance(command_id,str) or not isinstance(result,str) or result not in {'running','done','rejected','failed'}: return
-    with _lock, SessionLocal() as db:
+    with control_lock, SessionLocal() as db:
         row=db.get(ActuatorCommand,command_id)
         if not row or data.get('boot_id') != row.boot_id or data.get('actuator') != row.actuator: return
         if row.result in TERMINAL and not (row.result == 'timeout' and result in TERMINAL): return
@@ -131,7 +140,7 @@ def acknowledge(topic, data):
             automation_service.spray_ack(command_id,result,row.reason)
 
 def history(limit=30):
-    with _lock, SessionLocal() as db:
+    with control_lock, SessionLocal() as db:
         _expire(db)
         return [serialize(row) for row in db.scalars(select(ActuatorCommand).where(
             ActuatorCommand.device_id==settings.device_id).order_by(ActuatorCommand.ts.desc()).limit(limit))]

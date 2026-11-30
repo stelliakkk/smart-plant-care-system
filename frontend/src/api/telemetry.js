@@ -31,3 +31,11 @@ export function fetchHistory(deviceId, limit = 200) {
 export function simulate(payload) {
   return http.post('/telemetry/simulate', payload)
 }
+
+export function fetchEcReference() {
+  return http.get('/telemetry/ec-demo-reference')
+}
+
+export function resetEcReference() {
+  return http.post('/telemetry/ec-demo-reference')
+}

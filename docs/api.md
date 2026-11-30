@@ -2,6 +2,12 @@
 
 后端开发地址http://127.0.0.1:8000，Swagger /docs。前端localhost:5173经Vite代理/api和/images。设备在线与相机在线分别判定。
 
+## 登录与权限
+
+网页以 `POST /api/session` 提交 JSON 字段 `token`，成功后获得八小时 HttpOnly、SameSite=Strict 会话。浏览器写请求（含登录、退出）携带 `X-Plant-Request: 1`。当前身份与退出对应 `GET /api/session` 与 `DELETE /api/session`。脚本客户端可直接携带 `Authorization: Bearer <访问密钥>`。viewer 只读，operator 可提交操作。API、照片、接口文档和 WebSocket 均验证身份。
+
+历史遥测的 limit 取值 1～1000。下一页传入上一页返回的 next_cursor 作为 before_id，每页按采集时间正序返回。
+
 ## 设备与自动控制
 
 | 方法/路径 | 内容 |
@@ -25,11 +31,21 @@
 
 ## 传感器
 
-GET /api/telemetry/latest返回available/data；GET history返回count/data（最近记录按时间正序）；POST simulate可插入模拟读数，但不会触发自动补水/施肥，也不能证明真实MQTT设备在线。soil_moisture为当前探头标定的相对指标，soil_ec/temperature真实固件当前为null；模拟值不代表已接入实际传感器。
+GET /api/telemetry/latest返回available/data；GET history返回count/data（最近记录按时间正序）；POST simulate可插入模拟读数，但不会触发自动补水/施肥，也不能证明真实MQTT设备在线。soil_moisture为当前探头标定的相对指标，新版固件temperature上传实际DS18B20读数；soil_ec未标定仍为null。新增salinity_raw（ADC整数）、salinity_mv（mV整数）、salinity_status、temperature_status。缺测为null，旧记录状态unknown；模拟值不代表真实传感器。
 
 每条读数返回data_source：device（设备上报）、simulated（模拟）、unknown（历史来源未记录）。POST simulate无论请求如何填写data_source，均强制保存为simulated。MQTT旧固件不带字段时按device保存；模拟脚本显式发送simulated。旧数据库在后端启动时自动增加此列，既有记录保留unknown。
 
 总览数值旁显示来源小角标，历史表逐行显示来源；来源随记录刷新，不会把后续设备上报继续标记成模拟。device仅表示上报路径，不是测量准确性认证。
+
+### 未标定EC演示
+
+latest/history额外返回ec_estimate、ec_reference_id；与原始soil_ec分开，旧历史为空。
+真实采样首次有效时自动将其人为设为1.0 mS/cm。估算公式、有效范围和硬件假设见[sensors.md](sensors.md)。此值不参与自动控制。
+
+- `GET /api/telemetry/ec-demo-reference`：返回available/data；data包含device_id、reading_id、voltage_mv、reference_ec=1.0、created_at、supply_mv=3300。
+- `POST /api/telemetry/ec-demo-reference`：operator使用最新15秒内真实采样重设基准，从下一次上报起生效。采样失效、越界或过期返回400，不回退到旧值。支持可选device_id查询参数。旧记录不改写。
+
+模拟上报不会建立基准或生成估算。固件无需增加字段；升级后端自动迁移，两板均无需为此重新烧录。
 
 ## 相机与分析
 

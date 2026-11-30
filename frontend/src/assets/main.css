@@ -332,3 +332,5 @@ tbody tr:hover {
   font-family: Consolas, "Courier New", monospace;
   font-size: 13px;
 }
+
+.session-bar { display: flex; justify-content: flex-end; align-items: center; gap: .75rem; padding: .4rem 1rem; }

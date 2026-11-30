@@ -20,6 +20,7 @@ edge/**/compile_commands.json
 # 模板是 local_config.example.h, 每个人复制一份填自己的
 edge/**/main/local_config.h
 edge/**/main/generated_network_config.h
+edge/**/main/generated_access.h
 # 由 start_dev.ps1 读取的本机 WiFi 档案，含密码，绝不能提交
 scripts/network_profiles.local.json
 
@@ -37,9 +38,13 @@ venv/
 backend/.env
 backend/data/*.db
 backend/data/*.db-journal
+backend/data/backups/
 # 清脏数据前留的数据库备份(安全网), 别提交
 backend/data/*.bak*
 backend/data/images/
+backend/data/access.local.json*
+backend/data/camera-peer.local*
+backend/data/dev-process-*.json
 backend/logs/
 
 # ---------------------- 前端 Node ----------------------

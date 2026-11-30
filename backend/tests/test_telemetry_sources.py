@@ -2,7 +2,7 @@
 import uuid
 from datetime import datetime, timedelta
 
-from fastapi.testclient import TestClient
+from tests.client import operator_client
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.orm import Session
 
@@ -14,10 +14,10 @@ from scripts.sim_device import FakeSensors
 
 def test_mqtt_and_http_sources_roundtrip():
     device='pytest-source-'+uuid.uuid4().hex[:8]
-    with TestClient(app) as client:
+    with operator_client(app) as client:
         now=datetime.now()
         # Existing firmware omits the optional field and is still accepted.
-        _on_telemetry('plant/edge01/telemetry',dict(
+        _on_telemetry(f'plant/{device}/telemetry',dict(
             device_id=device,soil_moisture=30,ts=now.isoformat()))
         assert client.get('/api/telemetry/latest',params={'device_id':device}).json()['data']['data_source']=='device'
         # HTTP simulation cannot accidentally claim to be a hardware reading.
@@ -28,8 +28,8 @@ def test_mqtt_and_http_sources_roundtrip():
         assert client.get('/api/telemetry/latest',params={'device_id':device}).json()['data']['data_source']=='simulated'
         data=FakeSensors().step()
         data.update(device_id=device,ts=(now+timedelta(seconds=2)).isoformat())
-        _on_telemetry('plant/edge01/telemetry',data)
-        _on_telemetry('plant/edge01/telemetry',dict(
+        _on_telemetry(f'plant/{device}/telemetry',data)
+        _on_telemetry(f'plant/{device}/telemetry',dict(
             device_id=device,soil_moisture=31,ts=(now+timedelta(seconds=3)).isoformat()))
         readings=client.get('/api/telemetry/history',params={'device_id':device}).json()['data']
         assert [r['data_source'] for r in readings]==['device','simulated','simulated','device']

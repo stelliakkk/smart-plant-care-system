@@ -10,9 +10,8 @@
     .\\.venv\\Scripts\\python.exe scripts\\sim_device.py --interval 2 --device-id edge01
 
 它模拟的行为:
-    - 每 interval 秒发一次 plant/{device_id}/telemetry
-    - 每 5 次上报附带一次 plant/{device_id}/status 心跳
-    - 仅模拟遥测与在线心跳；不模拟新版指令回执、自动模式或互锁
+    - 每 interval 秒向 plant/{device_id}/simulated 上报模拟遥测
+    - 模拟器使用单独的账号；设备心跳由实物固件上报
     - 控制规则模拟请运行 tests/test_timed_pumps.py 等隔离测试
 
 按 Ctrl+C 退出。
@@ -26,6 +25,12 @@ import signal
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
+
+if not __package__:  # Also support: python scripts/sim_device.py
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.config import settings
 
 try:
     import paho.mqtt.client as mqtt
@@ -72,18 +77,18 @@ class FakeSensors:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="虚拟 ESP32 边缘端设备")
-    parser.add_argument("--host", default="127.0.0.1", help="MQTT broker 地址")
-    parser.add_argument("--port", type=int, default=1883, help="MQTT broker 端口")
-    parser.add_argument("--device-id", default="edge01", help="设备编号")
+    parser.add_argument("--host", default=settings.mqtt_host, help="MQTT broker 地址")
+    parser.add_argument("--port", type=int, default=settings.mqtt_port, help="MQTT broker 端口")
+    parser.add_argument("--device-id", default=settings.device_id, help="设备编号")
     parser.add_argument("--interval", type=float, default=3.0, help="上报间隔(秒)")
     args = parser.parse_args()
 
     sensors = FakeSensors()
     counter = {"n": 0}
-    started_at = time.time()
 
-    telemetry_topic = f"plant/{args.device_id}/telemetry"
-    status_topic = f"plant/{args.device_id}/status"
+
+    telemetry_topic = f"plant/{args.device_id}/simulated"
+
 
     # --------------------------- MQTT 回调 ---------------------------
     def on_connect(client, userdata, flags, reason_code, properties=None):
@@ -100,6 +105,8 @@ def main() -> None:
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2, client_id=f"sim-{args.device_id}"
     )
+    from app.core.access import credentials
+    client.username_pw_set('simulator', credentials()['simulator'])
     client.on_connect = on_connect
     client.on_disconnect = on_disconnect
     client.reconnect_delay_set(min_delay=1, max_delay=15)
@@ -134,18 +141,6 @@ def main() -> None:
                 f"盐分 {data['soil_ec']:>5}  温度 {data['temperature']:>5}C  "
                 f"光照 {data['light_lux']:>7} lux"
             )
-
-            # 每 5 次发一次心跳
-            if counter["n"] % 5 == 0:
-                status = {
-                    "device_id": args.device_id,
-                    "online": True,
-                    "rssi": random.randint(-70, -40),
-                    "uptime_s": int(time.time() - started_at),
-                    "fault": "",
-                }
-                client.publish(status_topic, json.dumps(status, ensure_ascii=False))
-                print(f"[心跳] 已上报 {status_topic}")
 
             time.sleep(args.interval)
     except KeyboardInterrupt:

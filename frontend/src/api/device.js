@@ -37,4 +37,6 @@ export function stopAllOutputs() { return http.post('/device/emergency-stop') }
 export function fetchAutomation() { return http.get('/device/automation') }
 export function setAutomation(actuator, enabled) { return http.post('/device/automation', {actuator, enabled}) }
 
+export function saveLightDelays(low_sec, high_sec) { return http.post("/device/light-delays", {low_sec, high_sec}) }
+
 export function savePumpSchedule(actuator, interval_sec, duration_ms) { return http.post('/device/pump-schedule', {actuator, interval_sec, duration_ms}) }

@@ -143,6 +143,9 @@ typedef struct {
     int   salinity_raw;   /* 盐分 ADC 原始值 */
     int   salinity_mv;    /* 盐分传感器电压 mV */
     float temperature_c;  /* DS18B20 温度 °C */
+    bool salinity_valid;
+    const char *salinity_status;
+    const char *temperature_status;
 } sample_result_t;
 
 /**
@@ -153,7 +156,7 @@ typedef struct {
  * @param out         采样结果
  */
 static void sample_once(const bool *light_ready, const bool *soil_ready,
-                        const bool *salinity_ready, const bool *temperature_ready,
+                        bool *salinity_ready, bool *temperature_ready,
                         sample_result_t *out)
 {
     out->light_lux = NAN;
@@ -163,6 +166,9 @@ static void sample_once(const bool *light_ready, const bool *soil_ready,
     out->salinity_raw = 0;
     out->salinity_mv = 0;
     out->temperature_c = NAN;
+    out->salinity_valid = false;
+    out->salinity_status = "unavailable";
+    out->temperature_status = "not_detected";
 
     /* ---------- 光照 (BH1750, 内部阻塞约 180ms 等测量完成) ---------- */
     if (*light_ready) {
@@ -190,25 +196,44 @@ static void sample_once(const bool *light_ready, const bool *soil_ready,
         }
     }
 
+    /* ADC初始化失败后限频重试；模拟读数本身不等于探头接线有效。 */
+    static int64_t next_salinity_retry_ms;
+    if (!*salinity_ready && esp_timer_get_time() / 1000 >= next_salinity_retry_ms) {
+        next_salinity_retry_ms = esp_timer_get_time() / 1000 + 10000;
+        *salinity_ready = salinity_sensor_init() == ESP_OK;
+    }
     /* ---------- 盐分 (GPIO7 ADC, 内部连读取平均) ---------- */
     if (*salinity_ready) {
+        out->salinity_status = "read_error";
         salinity_reading_t salinity = { 0, 0 };
         const esp_err_t err = salinity_sensor_read(&salinity);
         if (err == ESP_OK) {
             out->salinity_raw = salinity.raw;
             out->salinity_mv = salinity.voltage_mv;
+            out->salinity_valid = true;
+            out->salinity_status = "raw_only";
         } else {
             ESP_LOGW(TAG, "读盐分传感器失败: %s", esp_err_to_name(err));
         }
     }
 
     /* ---------- 温度 (GPIO8 DS18B20 1-Wire) ---------- */
+    static int64_t next_temperature_retry_ms;
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    if (!*temperature_ready && now_ms >= next_temperature_retry_ms) {
+        next_temperature_retry_ms = now_ms + 10000;
+        *temperature_ready = temperature_sensor_init() == ESP_OK;
+    }
     if (*temperature_ready) {
         float temperature_c = 0.0f;
         const esp_err_t err = temperature_sensor_read(&temperature_c);
         if (err == ESP_OK) {
             out->temperature_c = temperature_c;
+            out->temperature_status = "ok";
         } else {
+            *temperature_ready = false;
+            next_temperature_retry_ms = esp_timer_get_time() / 1000 + 10000;
+            out->temperature_status = "read_error";
             ESP_LOGW(TAG, "读 DS18B20 失败: %s", esp_err_to_name(err));
         }
     }
@@ -242,8 +267,9 @@ static void log_sample(const sample_result_t *r)
                  r->soil_raw, r->soil_mv, (double)r->soil_percent);
     }
 
-    snprintf(salinity_str, sizeof(salinity_str), "raw=%4d %4d mV",
-             r->salinity_raw, r->salinity_mv);
+    if (r->salinity_valid) {
+        snprintf(salinity_str, sizeof(salinity_str), "raw=%4d %4d mV", r->salinity_raw, r->salinity_mv);
+    } else snprintf(salinity_str, sizeof(salinity_str), "raw=  --    -- mV");
     if (isnan(r->temperature_c)) {
         snprintf(temperature_str, sizeof(temperature_str), "    -- C");
     } else {
@@ -259,15 +285,19 @@ static void log_sample(const sample_result_t *r)
 /**
  * @brief 把一轮采样上报给后端。
  *
- * 盐分原始值和温度已在本地读取；当前尚未将这两项接入遥测。
- * 盐分没有EC标定，温度暂未上传；传NAN会编码为JSON null。
+ * 温度和盐分原始值直接上报；EC无标定依据，继续传NAN。
+ * 缺测使用null和状态字段，不能把读取失败显示为真实0。
  */
 static void publish_sample(const sample_result_t *r)
 {
     const telemetry_sample_t t = {
         .soil_moisture = r->soil_percent,
         .soil_ec       = NAN,   /* 本地仅有raw/mV，尚无EC标定 */
-        .temperature   = NAN,   /* 已本地读取，尚未接入上传 */
+        .temperature   = r->temperature_c,
+        .salinity_raw  = r->salinity_valid ? r->salinity_raw : NAN,
+        .salinity_mv   = r->salinity_valid ? r->salinity_mv : NAN,
+        .salinity_status = r->salinity_status,
+        .temperature_status = r->temperature_status,
         .light_lux     = r->light_lux,
     };
 
@@ -377,7 +407,7 @@ if (!light_ready && !soil_ready && !salinity_ready && !temperature_ready) {
         }
 
         /* broker 地址里的 IP 必须和电脑当前 IP 一致(见 main/local_config.h) */
-        err = mqtt_report_init(LOCAL_MQTT_BROKER_URI, APP_DEVICE_ID);
+        err = mqtt_report_init(LOCAL_MQTT_BROKER_URI, APP_DEVICE_ID, LOCAL_MQTT_PASSWORD);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "MQTT 初始化失败: %s (本地采样继续)", esp_err_to_name(err));
         }

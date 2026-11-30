@@ -3,7 +3,8 @@
 import logging
 import threading
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from ipaddress import IPv4Address
+from app.core.access import camera_peer_file, credentials
 
 import httpx
 from sqlalchemy import select
@@ -26,28 +27,34 @@ _endpoint = CameraEndpoint()
 _lock = threading.Lock()
 
 
-def _valid_http_url(value: object) -> str:
-    if not isinstance(value, str):
-        return ""
-    parsed = urlparse(value)
-    return value if parsed.scheme == "http" and parsed.netloc else ""
+def camera_ip():
+    try:
+        value = settings.camera_ip or camera_peer_file().read_text(encoding="ascii").strip()
+        ip = IPv4Address(value)
+        if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+            return None
+        return str(ip)
+    except (ValueError, OSError):
+        return None
 
+def capture_headers():
+    return {"Authorization": "Bearer " + credentials()["capture"]}
 
 def update_from_status(payload: dict) -> None:
-    """只接受 cam01 的 HTTP 地址；相机重连热点后可覆盖旧地址。"""
     if payload.get("device_id") != settings.camera_device_id:
         return
-    stream_url = _valid_http_url(payload.get("stream_url"))
-    snapshot_url = _valid_http_url(payload.get("snapshot_url"))
+    ip = camera_ip()
     with _lock:
-        if "stream_url" in payload:
-            _endpoint.stream_url = stream_url
-        if snapshot_url:
-            _endpoint.snapshot_url = snapshot_url
-
+        for field, path in (("snapshot_url", "capture"), ("stream_url", "stream")):
+            expected = f"http://{ip}/{path}"
+            setattr(_endpoint, field, expected if ip and payload.get(field) == expected else "")
 
 def endpoint() -> CameraEndpoint:
+    # Check the authenticated peer again after a DHCP change.
+    ip = camera_ip()
     with _lock:
+        if not ip or _endpoint.snapshot_url != f"http://{ip}/capture":
+            return CameraEndpoint()
         return CameraEndpoint(_endpoint.stream_url, _endpoint.snapshot_url)
 
 
@@ -82,7 +89,8 @@ def capture_metadata() -> CameraFrame:
         return row
 
     try:
-        response = httpx.get(current.snapshot_url, timeout=settings.camera_http_timeout_sec)
+        response = httpx.get(current.snapshot_url, timeout=settings.camera_http_timeout_sec,
+                             headers=capture_headers(), trust_env=False, follow_redirects=False)
         response.raise_for_status()
         row.content_type = response.headers.get("content-type", "").split(";", 1)[0]
         if row.content_type != "image/jpeg":

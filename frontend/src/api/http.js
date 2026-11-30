@@ -14,7 +14,9 @@ const BASE = import.meta.env.VITE_API_BASE || ''
 
 const http = axios.create({
   baseURL: `${BASE}/api`,
+  withCredentials: true,
   timeout: 10000,
+  headers: { 'X-Plant-Request': '1' },
 })
 
 // 响应拦截器: 直接把 data 交出去, 顺便把常见错误在控制台说清楚。
@@ -22,6 +24,7 @@ const http = axios.create({
 http.interceptors.response.use(
   (res) => res.data,
   (err) => {
+    if (err.response?.status === 401) window.dispatchEvent(new Event('plant-session-expired'))
     const url = err.config?.url ?? ''
     if (err.code === 'ECONNABORTED') {
       console.warn(`[API] 请求超时: ${url}`)

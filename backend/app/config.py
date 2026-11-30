@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     database_url: str = ""
 
     # ---------------- MQTT ----------------
+    plant_local_broker: bool = False
     mqtt_host: str = "127.0.0.1"
     mqtt_port: int = 1883
     mqtt_username: str = ""
@@ -72,6 +73,8 @@ class Settings(BaseSettings):
 
     # ---------------- 摄像头 ----------------
     # USB 摄像头的旧预留参数；ESP32-CAM 接入后仍保留，避免破坏既有配置。
+    camera_ip: str = ""  # Optional pinned LAN IPv4 for an external broker.
+    access_file: Path = BASE_DIR / "data" / "access.local.json"
     camera_index: int = 0
     camera_width: int = 1280
     camera_height: int = 720
