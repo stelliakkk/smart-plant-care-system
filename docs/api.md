@@ -15,6 +15,7 @@
 | GET /api/health | 后端、MQTT、AI配置状态 |
 | GET /api/device/status | S3在线、boot_id、control_ready、四路actuators、automation_ready、timed_pumps_ready、automation、light_lux/light_fault |
 | POST /api/device/command | 手动on/off；actuator四选一、duration_ms整数、source=manual；返回sent和command_id，不等于实际执行 |
+| POST /api/device/duty | operator设置四路开启时占空比：{actuator, duty_percent:1～100整数}；暂停该路自动，NVS保存，运行中立即应用且停止时间不变；关闭状态只保存，不启动负载 |
 | GET /api/device/control-log?limit=30 | 最近指令与running/done/rejected/failed/timeout状态 |
 | POST /api/device/emergency-stop | 暂停四路自动并分别下发off；离线无法保证指令送达 |
 | GET /api/device/automation | 四路模式、板端确认、两路定时参数/下次时间/回执、光照、虫害计数、48小时冷却和事件 |
@@ -28,6 +29,10 @@
 ```
 
 随后POST /api/device/automation {"actuator":"pump","enabled":true}，从恢复时刻重新等待600秒。关闭/保存/手动控制不修改另一泵配置；修改参数不会隐式启用。
+
+PWM设置返回sent/command_id，只代表发送；确认需看操作记录done/duty_saved及板端心跳。GET /api/device/status新增pwm_ready、duty_settings和duty_outputs，后两项均为四路整数百分比：设置1～100，当前输出0～100（0为关闭）。仅完整有效的新固件心跳才启用PWM控件，旧固件保留原有开关功能但拒绝新设置。运行记录增加nullable duty_percent，只有set_duty明确记录请求值；不会把上一次心跳占空比当作on指令的实际值。关闭仍使用off，不接受用0占空比代替关闭。
+
+默认三泵50%、灯100%，20kHz、10位；保存到S3 NVS，后端重启从心跳重新获知，S3重启不自动开启负载（本地自动补光启用时仍按传感器规则运行）。恢复自动后使用相同保存值，不改变原运行时长/冷却/互锁。占空比不是实测亮度/流量；低占空比可能不启动，喷雾压力需实测。
 
 ## 传感器
 

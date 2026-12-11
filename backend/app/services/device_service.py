@@ -44,6 +44,9 @@ def mark_seen(
     timed_pumps_ready: bool | None = None,
     light_lux: float | None = None,
     light_fault: str = "",
+    pwm_ready: bool | None = None,
+    duty_settings: dict | None = None,
+    duty_outputs: dict | None = None,
 ) -> DeviceStatus:
     """收到任何一条上行报文时调用, 刷新在线状态。"""
     now = datetime.now()
@@ -62,6 +65,9 @@ def mark_seen(
             status.timed_pumps_ready=False
             status.automation={}
             status.actuators={}
+            status.pwm_ready=False
+            status.duty_settings={}
+            status.duty_outputs={}
         status.boot_id = boot_id if isinstance(boot_id, str) else ""
     if control_ready is not None:
         status.control_ready = control_ready is True
@@ -78,6 +84,15 @@ def mark_seen(
         valid = all(type(value) is int and 1 <= value <= 3600 for value in (low_sec, high_sec))
         status.light_delays = LightDelays(low_sec=low_sec, high_sec=high_sec) if valid else None
     if timed_pumps_ready is not None: status.timed_pumps_ready = timed_pumps_ready is True
+    if pwm_ready is not None:
+        names = {"pump", "fertilizer", "spray", "grow_light"}
+        def valid_duties(values, minimum):
+            return (isinstance(values, dict) and set(values) == names
+                    and all(type(value) is int and minimum <= value <= 100 for value in values.values()))
+        status.pwm_ready = (pwm_ready is True and valid_duties(duty_settings, 1)
+                            and valid_duties(duty_outputs, 0))
+        status.duty_settings = dict(duty_settings) if status.pwm_ready else {}
+        status.duty_outputs = dict(duty_outputs) if status.pwm_ready else {}
     if fault is not None:
         status.fault = fault
     _status_cache[device_id] = status

@@ -4,12 +4,23 @@
 
 | actuator | GPIO | 开启PWM | 时长 |
 |---|---|---|---|
-| pump 补水泵 | 9 | 20kHz / 50% | 1～30000ms |
-| fertilizer 施肥泵 | 11 | 20kHz / 50% | 1～30000ms |
-| spray 农药泵 | 13 | 20kHz / 50% | 1～30000ms |
-| grow_light 补光灯 | 15 | 20kHz / 100% | 0持续开启，正数≤600000ms |
+| pump 补水泵 | 9 | 20kHz，默认50%，可设1～100% | 1～30000ms |
+| fertilizer 施肥泵 | 11 | 20kHz，默认50%，可设1～100% | 1～30000ms |
+| spray 农药泵 | 13 | 20kHz，默认50%，可设1～100% | 1～30000ms |
+| grow_light 补光灯 | 15 | 20kHz，默认100%，可设1～100% | 0持续开启，正数≤600000ms |
 
 初始化均为0%，已移除上电5秒测试函数、声明和调用，没有旧启用开关。所有PWM写入由plant_control任务执行，约20ms检查运行期限。关闭失败继续重试，failed不伪装成已关闭。
+
+## 网页占空比调节（2026-11-30）
+
+operator在“手动与自动控制”每路卡片中拖动滑块或填写整数百分比，再点击“应用占空比并暂停自动”。viewer只读。滑动本身不发送指令；范围1～100%，关闭使用原有关闭按钮。旧固件未报告pwm_ready时控件禁用，并提示升级S3，CAM无需更新。
+
+- POST /api/device/duty发送{actuator,duty_percent}，沿用command_id/boot_id/期限、QoS1、去重和板端回执。记录保存该设置值；sent不表示已生效。
+- 设置保存在S3 NVS。输出关闭时只保存，不启动；运行中立即应用但不改变原定停止时间，也不替换原运行指令的ID。
+- 调节暂停对应自动模式；自动泵原来已开始的本次限时运行继续到原定时间。自动亮灯时调节会转为手动亮灯，之后可手动关闭或恢复自动。恢复自动后沿用保存的占空比。
+- 网页分开显示“板端设置”和“当前输出”。当前输出0表示PWM已设置关闭；不代表流量或亮度传感器确认。断网时状态未知，不继续展示成当前正常值。
+- 低占空比可能无法启动泵，占空比不等于流量百分比；喷雾压力/实际亮度与最低可用值需实物测量。
+- 关闭优先于排队的旧配置；正在停止时拒绝调节。NVS失败回failed；保存后驱动应用失败时回failed并请求关闭，关闭失败继续重试。
 
 补水与施肥在板端互斥：另一泵输出开启、正在停止或仍有运行任务时，拒绝开启并回pump_interlock；关闭始终绕过互斥。后端同时检查板子状态与pending/running指令，避免心跳尚未反映已下发动作时同时开泵。
 
@@ -25,4 +36,4 @@ POST /api/device/command只接外部source=manual、action=on/off。sent=true只
 
 GET /api/device/control-log默认最近30条。模式动作auto_on/auto_off也有回执，由自动化接口内部生成，外部不能直接提交。新启动会话、过期、retain、非法类型/时长和重复ID由板端处理。完整报文见[mqtt_topics.md](mqtt_topics.md)。
 
-代码/软件测试通过不替代实体负载联调。2026-11-02用户确认补光灯已实测、三路泵已接线但未实测运行；板上定时能力以timed_pumps_ready为准。启用步骤见[automation_control.md](automation_control.md)与[s3_partitions.md](s3_partitions.md)。本次后端轮换修复不要求重新烧录。
+代码/软件测试通过不替代实体负载联调。2026-11-02用户确认补光灯已实测、三路泵已接线但未实测运行；板上定时能力以timed_pumps_ready为准。启用步骤见[automation_control.md](automation_control.md)与[s3_partitions.md](s3_partitions.md)。本次PWM功能需要后端重启完成列迁移、S3烧录新固件；CAM无需修改。本轮只编译，未烧录。

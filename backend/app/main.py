@@ -92,6 +92,9 @@ def _on_status(topic: str, data: dict) -> None:
                 timed_pumps_ready=data.get("timed_pumps_ready", False),
                 light_lux=data.get("light_lux"),
                 light_fault=data.get("light_fault", ""),
+                pwm_ready=data.get("pwm_ready", False),
+                duty_settings=data.get("duty_settings"),
+                duty_outputs=data.get("duty_outputs"),
             )
             camera_service.update_from_status(data)
             if data.get("device_id") == settings.device_id:

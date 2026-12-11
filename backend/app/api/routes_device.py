@@ -9,7 +9,7 @@ import logging
 
 from fastapi import APIRouter, Query, HTTPException
 
-from app.schemas.device import CommandRequest, DeviceStatus, LightDelays, LightDelayCommand
+from app.schemas.device import CommandRequest, DeviceStatus, LightDelays, LightDelayCommand, DutyRequest, DutyCommand
 from app.services import device_service, command_service
 
 logger = logging.getLogger(__name__)
@@ -67,6 +67,11 @@ def light_delays(request: LightDelays):
     return command_service.submit(LightDelayCommand(**request.model_dump()), internal=True)
 
 
+@router.post('/duty', summary='设置灯光亮度或泵PWM占空比')
+def set_duty(request: DutyRequest):
+    return command_service.submit(DutyCommand(**request.model_dump()))
+
+
 class PumpScheduleRequest(BaseModel):
     actuator: Literal['pump','fertilizer']
     interval_sec: StrictInt = Field(ge=60,le=604800)
@@ -75,3 +80,16 @@ class PumpScheduleRequest(BaseModel):
 @router.post('/pump-schedule')
 def pump_schedule(request: PumpScheduleRequest):
     return automation_service.configure_pump(request.actuator,request.interval_sec,request.duration_ms)
+
+
+class PumpModeRequest(BaseModel):
+    actuator: Literal['pump', 'fertilizer']
+    mode: Literal['off', 'timed', 'ai', 'hybrid']
+
+
+@router.post('/pump-mode')
+def pump_mode(request: PumpModeRequest):
+    try:
+        return automation_service.set_pump_mode(request.actuator, request.mode)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None

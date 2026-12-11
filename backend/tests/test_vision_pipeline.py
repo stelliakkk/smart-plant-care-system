@@ -31,7 +31,7 @@ def mocked_http(monkeypatch):
     device_service.mark_seen('cam01')
     monkeypatch.setattr(settings, 'deepseek_api_key', 'test-only-key')
     monkeypatch.setattr(settings, 'deepseek_base_url', 'https://provider')
-    outcome = {'status':200, 'content':dict(has_issue=None,diagnosis='不能确诊',visible_signs='叶片',possible_causes='需观察',advice='观察光照',uncertainty='品种未知')}
+    outcome = {'status':200, 'content':dict(plant_identity='无法识别', disease='无法判断', water_status='unknown', nutrient_status='unknown', has_issue=None,diagnosis='不能确诊',visible_signs='叶片',possible_causes='需观察',advice='观察光照',uncertainty='品种未知')}
     calls = []
     def handle(request):
         calls.append(request)
@@ -52,7 +52,9 @@ def test_high_resolution_capture_analysis_and_api_history(mocked_http):
     assert (settings.image_dir / record['image_url'].split('/')[-1]).is_file()
     calls = mocked_http[1]
     payload = json.loads(calls[1].content)
-    assert payload['messages'][0]['content'][1]['image_url']['url'].startswith('data:image/jpeg;base64,')
+    assert payload['thinking']['type'] == 'enabled'
+    assert payload['messages'][0] == {'role':'system','content':vs.PROMPT}
+    assert payload['messages'][1]['content'][1]['image_url']['url'].startswith('data:image/jpeg;base64,')
     assert calls[1].headers['Authorization'] == 'Bearer test-only-key'
     with operator_client(app) as client:
         latest = client.get('/api/vision/latest').json()

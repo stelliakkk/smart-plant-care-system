@@ -18,6 +18,8 @@ telemetry含device_id、soil_moisture、soil_ec、temperature、light_lux，新�
 
 S3心跳含online、rssi、uptime_s、fault、boot_id、control_ready、actuators四路布尔；automation_ready、automation四路布尔、timed_pumps_ready、light_lux、light_fault。timed_pumps_ready缺失/false时后端禁止新的定时泵命令，但兼容旧固件原有功能。
 
+PWM新版心跳另含pwm_ready=true、duty_settings和duty_outputs，字典键均为pump/fertilizer/spray/grow_light。设置范围1～100，当前PWM输出范围0～100，关闭为0。当前输出是驱动设置成功的值，不代表实际流量/亮度；驱动停止失败期间可能保留上一次成功设置，需看失败回执并排查硬件。旧固件字段缺失时不支持网页调占空比。
+
 CAM每3秒发布device_id=cam01和snapshot_url=http://实际IP/capture，stream_url为空。图片走HTTP；后端每300秒定时拍照、保存并分析，不再每分钟仅抓元数据。
 
 ## 指令
@@ -33,6 +35,8 @@ command_id为32位小写十六进制UUID，boot_id为本次S3的8位小写十六
 - 模式：source=manual，action=auto_on/auto_off，duration_ms=0，由后端自动化接口内部产生，四路支持并保存NVS。
 - 后端外部/command只允许手动on/off，自动执行必须由内部规则生成；原source=ai不是固件可执行来源。
 - 两泵互斥涵盖手动/自动，板端拒绝另一泵正运行/停止的开启指令，reason=pump_interlock。
+- 占空比：source=manual、action=set_duty、duration_ms=0、duty_percent为1～100的整数，其他关联字段同上。通过POST /api/device/duty产生，不能用通用/command绕过契约。设置与该路手动模式保存到NVS；关闭状态仅保存，运行中立即改变PWM但不重置stop_at或原运行指令ID。未来手动/自动开启均沿用保存值。
+- 新配置不占用紧急关闭槽；若排队期间收到后续关闭，关闭优先并取消更早的同路排队配置。执行失败不伪报成功：duty_save_failed表示保存失败，duty_apply_failed表示保存后应用失败并请求关闭，output_stop_pending表示该路正在停止；done/duty_saved后仍应核对心跳。
 
 ## 回执
 

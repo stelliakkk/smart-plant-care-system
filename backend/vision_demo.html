@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>植物识图测试台</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #eef4ed; color: #173626; font: 16px/1.6 system-ui, sans-serif }
+  main { max-width: 1040px; margin: 6vh auto; padding: 0 20px }
+  h1 { font-size: clamp(2rem, 5vw, 3.3rem); letter-spacing: -.05em; margin: 0 }
+  h2 { margin: 0 0 12px; font-size: 1.2rem }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 22px }
+  section { background: white; padding: 22px; border: 1px solid #d6e2d6; border-radius: 16px }
+  section:last-child { grid-column: 1 / -1 }
+  img { display: block; max-width: 100%; max-height: 360px; margin: 12px auto; border-radius: 10px }
+  [hidden] { display: none }
+  button { color: white; background: #17633d; border: 0; border-radius: 8px; padding: 10px 16px; cursor: pointer }
+  button:disabled { opacity: .55; cursor: default }
+  #reset { background: #466357 }
+  input { max-width: 100% }
+  dt { font-weight: 650; margin-top: .65em }
+  dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere }
+  #status { color: #77481e }
+  @media (max-width: 640px) { .grid { grid-template-columns: 1fr } }
+</style>
+<main>
+  <h1>植物识图测试台</h1>
+  <p id="model">正在读取模型配置…</p>
+  <div class="grid">
+    <section>
+      <h2>上传植物照片</h2>
+      <p>JPEG、PNG、WebP，最大 8 MB。分析时会将图片发送给 DeepSeek。</p>
+      <form id="upload">
+        <input id="photo" aria-label="选择植物照片" type="file" accept="image/jpeg,image/png,image/webp" required>
+        <img id="preview" alt="待分析的植物照片" hidden>
+        <p><button id="submit" disabled>分析图片</button></p>
+      </form>
+      <p id="status" role="status"></p>
+    </section>
+    <section>
+      <h2>识别结果</h2>
+      <p id="empty">上传图片后，这里会显示植物种类、可见依据和养护建议。</p>
+      <dl id="result"></dl>
+    </section>
+    <section>
+      <h2>泵动作模拟</h2>
+      <p>把每张不同的上传图片当作一次定时采样。模拟独立计数，假设自动喷洒已开启、设备就绪且初始无冷却。此页不会向设备发送指令。</p>
+      <ul id="actions" aria-live="polite"><li>等待分析结果。</li></ul>
+      <button id="reset" type="button">重置模拟</button>
+    </section>
+  </div>
+</main>
+<script>
+  const byId = id => document.getElementById(id)
+  const photo = byId('photo'), preview = byId('preview'), submit = byId('submit')
+  const status = byId('status'), result = byId('result'), actions = byId('actions')
+  let url, configured = false, sequence = 0, cooling = false, previousDigest = null
+  const labels = {
+    plant_identity: '植物识别', diagnosis: '综合结论', disease: '病害判断', pest_status: '虫害状态',
+    pest_evidence: '虫害依据', water_status: '水分状态', nutrient_status: '营养状态',
+    visible_signs: '可见特征', possible_causes: '可能原因', advice: '养护建议', uncertainty: '不确定性',
+  }
+  const values = {
+    pest_status: {detected:'明确虫害', suspected:'疑似', none:'未见', unknown:'无法判断'},
+    water_status: {dry_signs:'有缺水迹象', excess_signs:'有水分过多迹象', normal:'未见明显异常', unknown:'无法判断'},
+    nutrient_status: {deficiency_signs:'有缺素迹象', normal:'未见明显异常', unknown:'无法判断'},
+  }
+  function showActions(lines) {
+    actions.replaceChildren(...lines.map(line => Object.assign(document.createElement('li'), {textContent: line})))
+  }
+  function simulate(data, digest) {
+    const detected = data.pest_status === 'detected' && Boolean(data.pest_evidence?.trim())
+    let spray
+    if (cooling) {
+      spray = '模拟冷却中，跳过喷洒。可重置以测试下一组图片。'
+    } else if (digest === previousDigest) {
+      spray = '这张图与上次相同，未作为新采样计入。连续明确检出 ' + sequence + '/2。'
+    } else {
+      sequence = detected ? sequence + 1 : 0
+      if (sequence === 2) {
+        cooling = true
+        spray = '满足两次连续阳性，模拟喷洒 2 秒，进入模拟 48 小时冷却。'
+      } else if (detected) {
+        spray = '本张明确检出虫害且有可见依据，已计入 ' + sequence + '/2。等待下一张不同图片。'
+      } else {
+        const reason = {
+          suspected: '本张为疑似虫害',
+          none: '本张未见虫害',
+          unknown: '本张无法判断虫害',
+          detected: '本张标为明确虫害，但缺少可见依据',
+        }[data.pest_status] || '本张缺少有效的虫害结论'
+        spray = reason + '，连续明确检出已归零（0/2）。'
+      }
+    }
+    previousDigest = digest
+    showActions([
+      '农药泵 · ' + spray,
+      '补水泵 · ' + (data.water_status === 'dry_signs' ? '出现缺水迹象，可作为候选输入。' : '本张照片无明确补水候选。') + ' 正式项目仍按定时规则运行。',
+      '施肥泵 · ' + (data.nutrient_status === 'deficiency_signs' ? '出现缺素迹象，可作为候选输入。' : '本张照片无明确施肥候选。') + ' 正式项目仍按定时规则运行。',
+    ])
+  }
+  byId('reset').onclick = () => {
+    sequence = 0
+    cooling = false
+    previousDigest = null
+    showActions(['模拟已重置，等待分析结果。'])
+  }
+  photo.onchange = () => {
+    if (url) URL.revokeObjectURL(url)
+    const file = photo.files[0]
+    preview.hidden = !file
+    if (file) preview.src = url = URL.createObjectURL(file)
+    submit.disabled = !file || !configured
+    status.textContent = ''
+    result.replaceChildren()
+    byId('empty').hidden = false
+  }
+  fetch('/config').then(response => response.json()).then(data => {
+    configured = data.configured
+    byId('model').textContent = data.model + ' · 思考模式开启 · detail: high'
+    if (!configured) status.textContent = '后端缺少 DeepSeek API Key。'
+    submit.disabled = !configured || !photo.files.length
+  }).catch(() => { status.textContent = '无法读取测试服务配置。' })
+  byId('upload').onsubmit = async event => {
+    event.preventDefault()
+    const file = photo.files[0]
+    if (!configured || !file) return
+    if (file.size > 8 * 1024 * 1024) {
+      status.textContent = '图片超过 8 MB。'
+      return
+    }
+    photo.disabled = submit.disabled = byId('reset').disabled = true
+    status.textContent = '正在分析，思考模式可能需要等待片刻…'
+    try {
+      const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))).join(',')
+      const response = await fetch('/analyze', {
+        method: 'POST', headers: {'X-Plant-Demo': '1', 'Content-Type': 'application/octet-stream'}, body: file,
+      })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.detail || '分析失败')
+      result.replaceChildren()
+      byId('empty').hidden = true
+      for (const [key, label] of Object.entries(labels)) {
+        const value = data.result[key]
+        if (!value) continue
+        result.append(Object.assign(document.createElement('dt'), {textContent: label}),
+          Object.assign(document.createElement('dd'), {textContent: values[key]?.[value] || value}))
+      }
+      simulate(data.result, digest)
+      status.textContent = '分析完成。'
+    } catch (error) {
+      sequence = 0
+      previousDigest = null
+      showActions(['分析失败，连续阳性计数已清零。'])
+      status.textContent = error.message
+    } finally {
+      photo.disabled = submit.disabled = byId('reset').disabled = false
+    }
+  }
+</script>
+</html>

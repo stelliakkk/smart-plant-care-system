@@ -143,6 +143,7 @@ class ActuatorCommand(Base):
     actuator: Mapped[str] = mapped_column(String(32))
     action: Mapped[str] = mapped_column(String(16))
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    duty_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
     result: Mapped[str] = mapped_column(String(16), default="pending")
     reason: Mapped[str] = mapped_column(Text, default="")
 

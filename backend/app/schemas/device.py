@@ -45,6 +45,16 @@ class LightDelays(BaseModel):
     high_sec: StrictInt = Field(ge=1, le=3600)
 
 
+class DutyRequest(BaseModel):
+    actuator: ActuatorName
+    duty_percent: StrictInt = Field(ge=1, le=100, description="开启时PWM占空比；停止使用off")
+
+
+class DutyCommand(CommandRequest):
+    action: Literal["set_duty"] = "set_duty"
+    duty_percent: StrictInt = Field(ge=1, le=100)
+
+
 class LightDelayCommand(CommandRequest, LightDelays):
     actuator: Literal[ActuatorName.GROW_LIGHT] = ActuatorName.GROW_LIGHT
     action: Literal["light_delays"] = "light_delays"
@@ -79,4 +89,7 @@ class DeviceStatus(BaseModel):
     automation: dict[str, bool] = Field(default_factory=dict)
     light_lux: float | None = None
     light_fault: str = ""
+    pwm_ready: bool = False
+    duty_settings: dict[str, int] = Field(default_factory=dict)
+    duty_outputs: dict[str, int] = Field(default_factory=dict)
 

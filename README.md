@@ -103,6 +103,8 @@ npm run build
 
 ## 文档
 
+2026-11-30新增：网页操作员可调节补光灯亮度占空比和三路泵占空比（1～100%），S3保存设置、报告当前PWM输出；调节不延长运行时间，暂停对应自动模式。使用前需更新S3固件并重启后端，CAM无需更新。具体说明见[手动控制](docs/manual_control.md)。修改前源码保存点为328a9df。
+
 入口：[docs/README.md](docs/README.md)。
 
 硬件原理图：[SCH_Schematic1_2026-11-02.pdf](docs/hardware/SCH_Schematic1_2026-11-02.pdf)（4页，当前实物版本）。

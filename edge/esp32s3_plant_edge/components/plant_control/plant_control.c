@@ -16,13 +16,16 @@
 #include "wifi_sta.h"
 
 static const char *names[] = {"pump","fertilizer","spray","grow_light"};
-typedef struct { char id[33]; int actuator; bool on; int mode; bool automatic; uint32_t duration; int64_t expires; uint16_t low_sec, high_sec; uint64_t sequence; } command_t;
+typedef struct { char id[33]; int actuator; bool on; int mode; bool automatic; uint32_t duration; int64_t expires; uint16_t low_sec, high_sec; uint8_t duty; uint64_t sequence; } command_t;
 typedef struct { char id[33]; int actuator; char result[16]; char reason[80]; int64_t expires; } receipt_t;
 static QueueHandle_t queue;
 static plant_control_ack_fn publish_ack;
 static char boot_id[9];
 static atomic_bool connected, stop_requested;
 static bool outputs[4], pending_stop[4], auto_active[4];
+static uint8_t duty_settings[4] = {50, 50, 50, 100};
+static uint8_t duty_outputs[4];
+static const char *duty_keys[] = {"duty_pump", "duty_fert", "duty_spray", "duty_light"};
 static const char *mode_keys[]={"pump","fertilizer","spray","light"};
 static int64_t stop_at[4];
 static char active_ids[4][33];
@@ -74,14 +77,23 @@ static void acknowledge(const char *id,int index,const char *result,const char *
     if(!r) { r=&temporary; strlcpy(r->id,id,sizeof(r->id)); }
     r->actuator=index; strlcpy(r->result,result,sizeof(r->result)); strlcpy(r->reason,reason,sizeof(r->reason)); emit(r);
 }
-static esp_err_t output(int index,bool on) {
-    uint8_t duty=on ? (index==3 ? 100 : 50) : 0;
+static esp_err_t output_pwm(int index, uint8_t duty) {
+    esp_err_t err;
     switch(index) {
-    case 0:return actuator_pump_set_duty_percent(duty);
-    case 1:return saltwater_pump_set_duty_percent(duty);
-    case 2:return spray_pump_set_duty_percent(duty);
-    default:return grow_light_set_duty_percent(duty);
+    case 0:err=actuator_pump_set_duty_percent(duty);break;
+    case 1:err=saltwater_pump_set_duty_percent(duty);break;
+    case 2:err=spray_pump_set_duty_percent(duty);break;
+    default:err=grow_light_set_duty_percent(duty);break;
     }
+    if (err == ESP_OK) {
+        portENTER_CRITICAL(&state_mux);
+        duty_outputs[index] = duty;
+        portEXIT_CRITICAL(&state_mux);
+    }
+    return err;
+}
+static esp_err_t output(int index,bool on) {
+    return output_pwm(index, on ? duty_settings[index] : 0);
 }
 static bool stop(int index,const char *reason) {
     esp_err_t err=output(index,false);
@@ -104,12 +116,39 @@ static void apply(const command_t *cmd) {
     int i=cmd->actuator;
     receipt_t *slot=NULL;
     for(size_t n=0;n<64;n++) if(!receipts[n].id[0] || (receipts[n].expires<now_ms() && strcmp(receipts[n].result,"running"))) {slot=&receipts[n];break;}
-    if(!slot && (cmd->on || cmd->mode==1 || cmd->low_sec)) {acknowledge(cmd->id,i,"rejected","dedupe_capacity");return;}
+    if(!slot && (cmd->on || cmd->mode==1 || cmd->low_sec || cmd->duty)) {acknowledge(cmd->id,i,"rejected","dedupe_capacity");return;}
     if(slot) {memset(slot,0,sizeof(*slot));strlcpy(slot->id,cmd->id,sizeof(slot->id));slot->expires=cmd->expires;}
     if(!atomic_load(&connected) || !wifi_sta_is_connected() || atomic_load(&stop_requested)) {acknowledge(cmd->id,i,"rejected","mqtt_disconnected");return;}
     if(cmd->expires < now_ms() || cmd->expires > now_ms()+20000) {acknowledge(cmd->id,i,"rejected","command_expired");return;}
     if (cmd->sequence < stopped_sequence[i]) {
         acknowledge(cmd->id, i, "rejected", "superseded_by_stop");
+        return;
+    }
+    if (cmd->duty) {
+        if (pending_stop[i]) {acknowledge(cmd->id,i,"rejected","output_stop_pending");return;}
+        // Persist the setting and manual override together; never start an idle output.
+        nvs_handle_t handle;
+        esp_err_t err=nvs_open("automation",NVS_READWRITE,&handle);
+        if (err == ESP_OK) {
+            err=nvs_set_u8(handle,duty_keys[i],cmd->duty);
+            if(err==ESP_OK)err=nvs_set_u8(handle,mode_keys[i],0);
+            if(err==ESP_OK)err=nvs_commit(handle);
+            nvs_close(handle);
+        }
+        if (err != ESP_OK) {acknowledge(cmd->id,i,"failed","duty_save_failed");return;}
+        portENTER_CRITICAL(&state_mux);
+        duty_settings[i]=cmd->duty;
+        automatic_modes[i]=false;
+        portEXIT_CRITICAL(&state_mux);
+        auto_active[i]=false;
+        if(i==3)low_since=high_since=0;
+        // Preserve stop_at and active_ids: adjustment must not extend a pump run.
+        if (outputs[i] && output_pwm(i,cmd->duty)!=ESP_OK) {
+            stop(i,"duty_apply_failed");
+            acknowledge(cmd->id,i,"failed","duty_apply_failed");
+            return;
+        }
+        acknowledge(cmd->id,i,"done","duty_saved");
         return;
     }
     if (cmd->low_sec) {
@@ -240,6 +279,7 @@ esp_err_t plant_control_init(plant_control_ack_fn callback) {
         for(int i=0;i<4;i++) {
             uint8_t value=0;
             if(nvs_get_u8(handle,mode_keys[i],&value)==ESP_OK)automatic_modes[i]=value==1;
+            if(nvs_get_u8(handle,duty_keys[i],&value)==ESP_OK && value>=1 && value<=100)duty_settings[i]=value;
         }
         nvs_close(handle);
     }
@@ -266,10 +306,17 @@ void plant_control_receive(const char *json,size_t length,bool retained) {
        !cJSON_IsString(source)||(strcmp(source->valuestring,"manual") && strcmp(source->valuestring,"auto"))||!cJSON_IsNumber(dur)||!isfinite(dur->valuedouble)||
        dur->valuedouble<0||dur->valuedouble>600000||floor(dur->valuedouble)!=dur->valuedouble||
        !cJSON_IsNumber(expiry)||!isfinite(expiry->valuedouble)||expiry->valuedouble<0||expiry->valuedouble>9007199254740991.0||
-       (strcmp(action->valuestring,"on")&&strcmp(action->valuestring,"off")&&strcmp(action->valuestring,"auto_on")&&strcmp(action->valuestring,"auto_off")&&strcmp(action->valuestring,"light_delays"))) {cJSON_Delete(root);return;}
+       (strcmp(action->valuestring,"on")&&strcmp(action->valuestring,"off")&&strcmp(action->valuestring,"auto_on")&&strcmp(action->valuestring,"auto_off")&&strcmp(action->valuestring,"light_delays")&&strcmp(action->valuestring,"set_duty"))) {cJSON_Delete(root);return;}
     int index=-1; for(int i=0;i<4;i++) if(!strcmp(act->valuestring,names[i])) index=i;
     if(index>=0) {
         command_t command={.actuator=index,.mode=!strcmp(action->valuestring,"auto_on")?1:!strcmp(action->valuestring,"auto_off")?2:0,.automatic=!strcmp(source->valuestring,"auto"),.on=!strcmp(action->valuestring,"on"),.duration=(uint32_t)dur->valuedouble,.expires=(int64_t)expiry->valuedouble};
+        if (!strcmp(action->valuestring,"set_duty")) {
+            cJSON *duty=cJSON_GetObjectItemCaseSensitive(root,"duty_percent");
+            if(command.automatic || command.duration || !cJSON_IsNumber(duty) ||
+               !isfinite(duty->valuedouble) || duty->valuedouble<1 || duty->valuedouble>100 ||
+               floor(duty->valuedouble)!=duty->valuedouble) {cJSON_Delete(root);return;}
+            command.duty=(uint8_t)duty->valuedouble;
+        }
         if (!strcmp(action->valuestring, "light_delays")) {
             cJSON *low = cJSON_GetObjectItemCaseSensitive(root, "low_sec");
             cJSON *high = cJSON_GetObjectItemCaseSensitive(root, "high_sec");
@@ -284,7 +331,7 @@ void plant_control_receive(const char *json,size_t length,bool retained) {
             command.high_sec = high->valueint;
         }
         strlcpy(command.id,id->valuestring,sizeof(command.id));
-        const bool urgent = !command.low_sec && !command.on && !command.mode && !command.automatic;
+        const bool urgent = !command.duty && !command.low_sec && !command.on && !command.mode && !command.automatic;
         bool occupied = false;
         bool duplicate = false;
         portENTER_CRITICAL(&state_mux);
@@ -307,14 +354,22 @@ void plant_control_receive(const char *json,size_t length,bool retained) {
 }
 void plant_control_status(cJSON *root) {
     uint16_t low, high;
+    uint8_t configured[4], applied[4];
     bool snapshot[4],modes[4],fault;float lux;
-    portENTER_CRITICAL(&state_mux); low=low_delay_sec;high=high_delay_sec; memcpy(snapshot,outputs,sizeof(snapshot));memcpy(modes,automatic_modes,sizeof(modes));lux=light_value;fault=sensor_fault; portEXIT_CRITICAL(&state_mux);
+    portENTER_CRITICAL(&state_mux); low=low_delay_sec;high=high_delay_sec; memcpy(snapshot,outputs,sizeof(snapshot));memcpy(modes,automatic_modes,sizeof(modes));memcpy(configured,duty_settings,sizeof(configured));memcpy(applied,duty_outputs,sizeof(applied));lux=light_value;fault=sensor_fault; portEXIT_CRITICAL(&state_mux);
     cJSON_AddStringToObject(root,"boot_id",boot_id);
     cJSON_AddNumberToObject(root,"low_sec",low);
     cJSON_AddNumberToObject(root,"high_sec",high);
     cJSON_AddBoolToObject(root,"control_ready",queue!=NULL);
     cJSON_AddBoolToObject(root,"automation_ready",queue!=NULL);
     cJSON_AddBoolToObject(root,"timed_pumps_ready",queue!=NULL);
+    cJSON_AddBoolToObject(root,"pwm_ready",queue!=NULL);
+    cJSON *settings=cJSON_AddObjectToObject(root,"duty_settings");
+    cJSON *duties=cJSON_AddObjectToObject(root,"duty_outputs");
+    for(int i=0;i<4;i++) {
+        cJSON_AddNumberToObject(settings,names[i],configured[i]);
+        cJSON_AddNumberToObject(duties,names[i],applied[i]);
+    }
     cJSON *automation=cJSON_AddObjectToObject(root,"automation");
     cJSON_AddBoolToObject(automation,"pump",modes[0]);
     cJSON_AddBoolToObject(automation,"fertilizer",modes[1]);

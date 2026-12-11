@@ -40,3 +40,7 @@ export function setAutomation(actuator, enabled) { return http.post('/device/aut
 export function saveLightDelays(low_sec, high_sec) { return http.post("/device/light-delays", {low_sec, high_sec}) }
 
 export function savePumpSchedule(actuator, interval_sec, duration_ms) { return http.post('/device/pump-schedule', {actuator, interval_sec, duration_ms}) }
+
+export function setPumpMode(actuator, mode) { return http.post('/device/pump-mode', {actuator, mode}) }
+
+export function saveDuty(actuator, duty_percent) { return http.post('/device/duty', {actuator, duty_percent}) }

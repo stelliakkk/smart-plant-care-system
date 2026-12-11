@@ -68,6 +68,9 @@ def init_db() -> None:
         for column, definition in additions.items():
             if column not in columns:
                 connection.execute(text(f"ALTER TABLE sensor_reading ADD COLUMN {column} {definition}"))
+        command_columns = {column['name'] for column in inspect(connection).get_columns('actuator_command')}
+        if 'duty_percent' not in command_columns:
+            connection.execute(text('ALTER TABLE actuator_command ADD COLUMN duty_percent INTEGER'))
     # Seed before retention runs; old databases can already have an empty photo table.
     from sqlalchemy import func, select
     import json

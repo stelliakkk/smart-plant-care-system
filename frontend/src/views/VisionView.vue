@@ -93,6 +93,10 @@ onBeforeUnmount(() => { disposed = true; clearInterval(timer) })
       <h2 class="card-title">🔍 分析建议</h2>
       <p v-if="shown?.error" class="alert">{{ shown.error }}</p>
       <template v-if="result">
+        <p v-if="result.plant_identity">植物识别：{{ result.plant_identity }}</p>
+        <p v-if="result.disease">病害判断：{{ result.disease }}</p>
+        <p v-if="result.water_status">水分表现：{{ {dry_signs:'有缺水迹象',excess_signs:'有水分过多迹象',normal:'未见明显异常',unknown:'无法判断'}[result.water_status] }}</p>
+        <p v-if="result.nutrient_status">营养表现：{{ {deficiency_signs:'有缺素迹象',normal:'未见明显异常',unknown:'无法判断'}[result.nutrient_status] }}</p>
         <p><strong>{{ result.diagnosis }}</strong></p>
         <p>是否发现异常：{{ result.has_issue === null ? '无法判断' : result.has_issue ? '有可疑异常' : '未见明显异常' }}</p>
         <p>虫害判断：{{ {detected:'明确检测到虫害',suspected:'疑似虫害',none:'未见虫害',unknown:'无法判断'}[result.pest_status] || '旧结果，无专门虫害判定' }}</p>

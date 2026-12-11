@@ -10,9 +10,21 @@ from app.services import command_service as cs, device_service as ds
 COOLDOWN = timedelta(hours=48)
 MODE_KEYS={'grow_light':'light_auto','spray':'spray_auto','pump':'pump_auto','fertilizer':'fertilizer_auto'}
 PUMPS=('pump','fertilizer')
+AI_PUMP_DURATION_MS = 3000
+AI_PUMP_COOLDOWN = {'pump': timedelta(minutes=30), 'fertilizer': timedelta(days=1)}
+PUMP_LABELS = {'pump': '补水泵', 'fertilizer': '施肥泵'}
+HYBRID_INTERVAL = timedelta(hours=24)
+HYBRID_WAIT = timedelta(minutes=30)
 
 def _schedule_default():
-    return dict(interval_sec=0,duration_ms=0,next_run='',last_command='',last_reason='未配置清水演示参数')
+    return dict(interval_sec=0,duration_ms=0,next_run='',last_command='',last_reason='未配置清水演示参数',
+                mode='timed', ai_count=0, ai_last_photo='', ai_eligible_after='', ai_cooldown_until='')
+
+def pump_mode(state, actuator):
+    return state['pump_schedules'][actuator]['mode'] if state[MODE_KEYS[actuator]] else 'off'
+
+def _clear_pump_sequence(schedule):
+    schedule.update(ai_count=0, ai_last_photo='')
 
 def _load(db):
     row = db.get(AutomationState, settings.device_id)
@@ -26,14 +38,37 @@ def _load(db):
     schedules=state.setdefault('pump_schedules',{})
     for name in PUMPS:
         schedule=_schedule_default();schedule.update(schedules.get(name,{}));schedules[name]=schedule
+    water = schedules['pump']
+    water.setdefault('hybrid_base_command', '')
+    water.setdefault('hybrid_observe_after', '')
+    water.setdefault('hybrid_add_until', '')
     return row, state
+
+def hybrid_base_duration(schedule):
+    return schedule['duration_ms'] or AI_PUMP_DURATION_MS
+
+def hybrid_add_block(schedule, now=None):
+    now = datetime.now() if now is None else now
+    after = schedule['hybrid_observe_after']
+    if not after:
+        return '等待本周期基础补水完成回执'
+    if now < datetime.fromisoformat(after):
+        return '基础补水后观察中，等待 30 分钟'
+    until = schedule['hybrid_add_until']
+    if until and now < datetime.fromisoformat(until):
+        return '过去 24 小时已提交一次追加补水'
+    next_run = schedule['next_run']
+    if not next_run or datetime.fromisoformat(next_run) - now <= HYBRID_WAIT:
+        return '临近下一次基础补水，跳过追加'
+    return ''
 
 def _save(db, row, state):
     row.data = json.dumps(state, ensure_ascii=False)
     db.commit()
 
-def _event(state, reason, record_id=None):
-    state['last_reason'] = reason
+def _event(state, reason, record_id=None, *, update_summary=True):
+    if update_summary:
+        state['last_reason'] = reason
     state['events'] = [dict(ts=datetime.now().isoformat(), reason=reason, record_id=record_id)] + state['events'][:99]
 
 def status():
@@ -48,6 +83,9 @@ def status():
         for schedule in state['pump_schedules'].values():
             command=db.get(ActuatorCommand,schedule['last_command']) if schedule['last_command'] else None
             schedule['last_command_status']=cs.serialize(command) if command else None
+        state['pump_modes'] = {name: pump_mode(state, name) for name in PUMPS}
+        state['hybrid_base_duration_ms'] = hybrid_base_duration(state['pump_schedules']['pump'])
+        state['ai_pump_duration_ms'] = AI_PUMP_DURATION_MS
         state['automation_ready'] = board.automation_ready and board.online
         state['light_lux'] = board.light_lux
         state['light_fault'] = board.light_fault
@@ -57,15 +95,11 @@ def status():
         return state
 
 def configure(actuator, enabled):
+    if actuator in PUMPS:
+        return set_pump_mode(actuator, 'timed' if enabled else 'off')
     with cs.control_lock, SessionLocal() as db:
         row, state = _load(db)
         if actuator not in MODE_KEYS: raise ValueError('不支持的执行器')
-        if actuator in PUMPS:
-            schedule=state['pump_schedules'][actuator]
-            if enabled and not (60<=schedule['interval_sec']<=604800 and 1<=schedule['duration_ms']<=30000):
-                raise ValueError('请先保存定时间隔与运行时长')
-            schedule['next_run']=(datetime.now()+timedelta(seconds=schedule['interval_sec'])).isoformat() if enabled else ''
-            schedule['last_reason']='恢复自动，重新计时' if enabled else '自动暂停'
         state[MODE_KEYS[actuator]] = enabled
         if actuator == 'spray':
             state['count'] = 0
@@ -76,14 +110,45 @@ def configure(actuator, enabled):
         reconcile()
         return status()
 
+def set_pump_mode(actuator, mode):
+    if actuator not in PUMPS or (mode not in ('off', 'timed', 'ai') and (actuator, mode) != ('pump', 'hybrid')):
+        raise ValueError('不支持的泵或模式')
+    if mode in ('ai', 'hybrid') and settings.vision_interval_sec <= 0:
+        raise ValueError('请先开启定时拍照分析')
+    with cs.control_lock, SessionLocal() as db:
+        row, state = _load(db)
+        schedule = state['pump_schedules'][actuator]
+        if mode == 'hybrid' and pump_mode(state, actuator) == 'hybrid':
+            return status()
+        if mode == 'timed' and not (60 <= schedule['interval_sec'] <= 604800 and 1 <= schedule['duration_ms'] <= 30000):
+            raise ValueError('请先保存定时间隔与运行时长')
+        now = datetime.now()
+        state[MODE_KEYS[actuator]] = mode != 'off'
+        _clear_pump_sequence(schedule)
+        schedule['mode'] = mode
+        schedule['ai_eligible_after'] = now.isoformat()
+        schedule['next_run'] = (now + timedelta(seconds=schedule['interval_sec'])).isoformat() if mode == 'timed' else ''
+        if mode == 'hybrid':
+            schedule.update(next_run=(now + HYBRID_INTERVAL).isoformat(),
+                            hybrid_base_command='', hybrid_observe_after='')
+        schedule['last_reason'] = {
+            'off': '自动已关闭', 'timed': '定时已启用，重新计时', 'ai': 'AI 自动已启用，等待新照片',
+            'hybrid': '24 小时后首次基础补水，完成后开始观察',
+        }[mode]
+        _event(state, f'{PUMP_LABELS[actuator]}：{schedule["last_reason"]}', update_summary=False)
+        _save(db, row, state)
+        reconcile()
+        return status()
+
 def pause_manual(actuator):
     if actuator not in MODE_KEYS: return
     with cs.control_lock, SessionLocal() as db:
         row, state = _load(db)
         state[MODE_KEYS[actuator]] = False
         if actuator in PUMPS:
-            state['pump_schedules'][actuator]['next_run']=''
-            state['pump_schedules'][actuator]['last_reason']='手动操作，自动暂停'
+            schedule = state['pump_schedules'][actuator]
+            _clear_pump_sequence(schedule)
+            schedule.update(mode='off', next_run='', last_reason='手动操作，自动暂停')
         if actuator == 'spray':
             state['count'] = 0
             state['eligible_after'] = datetime.now().isoformat()
@@ -128,6 +193,65 @@ def spray_ack(command_id, result, reason):
         else: _event(state, '喷洒执行情况未知或异常，保留冷却')
         _save(db, row, state)
 
+def _evaluate_ai_pumps(state, record, photo_time, now, board):
+    ready = []
+    result = record.get('result') or {}
+    fresh = record.get('status') == 'done' and 0 <= (now - photo_time).total_seconds() <= 180
+    max_gap = max(360, settings.vision_interval_sec + 60)
+    for actuator in PUMPS:
+        mode = pump_mode(state, actuator)
+        if mode not in ('ai', 'hybrid'):
+            continue
+        schedule = state['pump_schedules'][actuator]
+        last = datetime.fromisoformat(schedule['ai_last_photo']) if schedule['ai_last_photo'] else None
+        since = datetime.fromisoformat(schedule['ai_eligible_after']) if schedule['ai_eligible_after'] else datetime.min
+        until = datetime.fromisoformat(schedule['ai_cooldown_until']) if schedule['ai_cooldown_until'] else datetime.min
+        if last and not 0 < (photo_time - last).total_seconds() <= max_gap:
+            _clear_pump_sequence(schedule)
+        reason = ''
+        if not fresh or photo_time <= since:
+            reason = '照片过期或分析无效，计数归零'
+        elif mode == 'hybrid':
+            reason = hybrid_add_block(schedule, now)
+            if not reason and photo_time < datetime.fromisoformat(schedule['hybrid_observe_after']):
+                reason = '观察期内的照片不计入'
+        elif now < until or photo_time < until:
+            reason = '冷却中，等待冷却后的新照片'
+        if not reason and (not board.online or not cs.mqtt_client.connected
+                           or not board.timed_pumps_ready or not board.automation.get(actuator)):
+            reason = '设备离线或自动模式尚未确认，计数归零'
+        if not reason and actuator == 'pump' and result.get('water_status') != 'dry_signs':
+            reason = '本张未判为缺水，计数归零'
+        elif not reason and actuator == 'fertilizer' and result.get('water_status') == 'excess_signs':
+            reason = '本张有过水迹象，跳过施肥并清零'
+        elif not reason and actuator == 'fertilizer' and result.get('nutrient_status') != 'deficiency_signs':
+            reason = '本张未判为缺素，计数归零'
+
+        if reason:
+            _clear_pump_sequence(schedule)
+        else:
+            schedule['ai_count'] += 1
+            schedule['ai_last_photo'] = photo_time.isoformat()
+            reason = f'连续 AI 判定 {schedule["ai_count"]}/2'
+            if schedule['ai_count'] >= 2:
+                ready.append(actuator)
+                _clear_pump_sequence(schedule)
+        schedule['last_reason'] = reason
+        _event(state, f'{PUMP_LABELS[actuator]}：{reason}', record['id'], update_summary=False)
+
+    if not ready:
+        return None
+    if ready[0] == 'pump' and pump_mode(state, 'fertilizer') == 'ai':
+        fertilizer = state['pump_schedules']['fertilizer']
+        had_candidate = fertilizer['ai_count'] > 0 or 'fertilizer' in ready
+        _clear_pump_sequence(fertilizer)
+        fertilizer['ai_eligible_after'] = now.isoformat()
+        if had_candidate:
+            reason = '补水优先，施肥等待新照片重新累计'
+            fertilizer['last_reason'] = reason
+            _event(state, reason, record['id'], update_summary=False)
+    return ready[0]
+
 def evaluate(record):
     if record.get('source') != 'scheduled': return
     with cs.control_lock, SessionLocal() as db:
@@ -160,20 +284,43 @@ def evaluate(record):
         _event(state, reason, record['id'])
         trigger = state['count'] >= 2
         if trigger: state['count']=0; state['last_photo']=''
+        ai_pump = _evaluate_ai_pumps(state, record, photo_time, now, board)
         _save(db, row, state)
         if trigger:
             response = cs.submit(CommandRequest(actuator='spray',action='on',duration_ms=2000,source='auto'), internal=True)
             if not response['sent']:
                 row, state = _load(db)
                 _event(state, response.get('reason','指令未发出'),record['id']); _save(db,row,state)
+        if ai_pump:
+            response = cs.submit(CommandRequest(actuator=ai_pump, action='on',
+                                                duration_ms=AI_PUMP_DURATION_MS, source='ai'), internal=True)
+            if not response['sent']:
+                row, state = _load(db)
+                reason = f'{response["reason"]}，本次跳过'
+                state['pump_schedules'][ai_pump]['last_reason'] = reason
+                _event(state, f'{PUMP_LABELS[ai_pump]}：{reason}', record['id'], update_summary=False)
+                _save(db, row, state)
 
 def reset_sequence():
     with cs.control_lock, SessionLocal() as db:
         row,state=_load(db); state['count']=0;state['last_photo']='';state['eligible_after']=datetime.now().isoformat()
         for name in PUMPS:
             schedule=state['pump_schedules'][name]
-            schedule['next_run']=(datetime.now()+timedelta(seconds=schedule['interval_sec'])).isoformat() if state[MODE_KEYS[name]] and schedule['interval_sec'] else ''
-            if state[MODE_KEYS[name]]: schedule['last_reason']='服务或S3重启，重新计时，不补发'
+            _clear_pump_sequence(schedule)
+            schedule['ai_eligible_after'] = state['eligible_after']
+            mode = pump_mode(state, name)
+            now = datetime.now()
+            if mode == 'hybrid':
+                due = datetime.fromisoformat(schedule['next_run']) if schedule['next_run'] else now + HYBRID_INTERVAL
+                if due <= now:
+                    due += HYBRID_INTERVAL * ((now - due) // HYBRID_INTERVAL + 1)
+                    schedule.update(hybrid_base_command='', hybrid_observe_after='')
+                schedule['next_run'] = due.isoformat()
+                schedule['last_reason'] = '服务或 S3 重启，保留计划与追加额度，等待新照片'
+            else:
+                schedule['next_run'] = (now + timedelta(seconds=schedule['interval_sec'])).isoformat() if mode == 'timed' and schedule['interval_sec'] else ''
+            if mode == 'timed': schedule['last_reason']='服务或S3重启，重新计时，不补发'
+            if mode == 'ai': schedule['last_reason']='服务或S3重启，等待新照片'
         _save(db,row,state)
 
 def observe_light(data):
@@ -202,25 +349,58 @@ def configure_pump(actuator, interval_sec, duration_ms):
         row,state=_load(db)
         state[MODE_KEYS[actuator]]=False
         schedule=state['pump_schedules'][actuator]
-        schedule.update(interval_sec=interval_sec,duration_ms=duration_ms,next_run='',last_reason='参数已保存，自动暂停；请恢复自动')
+        _clear_pump_sequence(schedule)
+        schedule.update(interval_sec=interval_sec,duration_ms=duration_ms,mode='off',next_run='',
+                        last_reason='参数已保存，选择定时后开始计时')
         _event(state,f'{actuator} 清水演示参数已保存，自动暂停')
         _save(db,row,state)
         reconcile()
         return status()
 
-def reserve_pump(command_id, actuator):
+def reserve_pump(command_id, actuator, *, ai=False):
     # Caller holds command lock, and command is already durable before MQTT publish.
     with SessionLocal() as db:
         row,state=_load(db)
         schedule=state['pump_schedules'][actuator]
         schedule['last_command']=command_id
-        schedule['last_reason']='定时指令已提交，等待S3确认'
+        hybrid = pump_mode(state, actuator) == 'hybrid'
+        if ai:
+            schedule['ai_cooldown_until'] = (datetime.now() + AI_PUMP_COOLDOWN[actuator]).isoformat()
+            if hybrid:
+                schedule['hybrid_add_until'] = (datetime.now() + HYBRID_INTERVAL).isoformat()
+            schedule['last_reason'] = '追加补水 3 秒，等待 S3 回执' if hybrid else 'AI 清水演示 3 秒，等待 S3 回执'
+            _event(state, f'{PUMP_LABELS[actuator]}：{schedule["last_reason"]}', state['last_record'],
+                   update_summary=False)
+            state['events'][0].update(command_id=command_id, source='ai')
+            _save(db, row, state)
+            return
+        if hybrid:
+            schedule['hybrid_base_command'] = command_id
+        schedule['last_reason'] = '基础补水已提交，等待 S3 完成回执' if hybrid else '定时指令已提交，等待S3确认'
         # Persist the turn before publishing, including uncertain/failed attempts.
         # The next contention must not always favor the first pump in PUMPS.
         state['last_scheduled_pump']=actuator
         _event(state,f'{actuator} 定时清水演示指令待确认')
         state['events'][0]['command_id']=command_id
         _save(db,row,state)
+
+def hybrid_base_ack(command_id, result, reason):
+    with SessionLocal() as db:
+        row, state = _load(db)
+        schedule = state['pump_schedules']['pump']
+        if pump_mode(state, 'pump') != 'hybrid' or schedule['hybrid_base_command'] != command_id:
+            return
+        if result == 'running':
+            return
+        schedule['hybrid_base_command'] = ''
+        if result == 'done' and reason == 'duration_elapsed':
+            schedule['hybrid_observe_after'] = (datetime.now() + HYBRID_WAIT).isoformat()
+            message = 'S3 确认基础补水到时关闭，开始观察 30 分钟'
+        else:
+            message = '基础补水未确认按时完成，本周期不追加'
+        schedule['last_reason'] = message
+        _event(state, f'补水泵：{message}', update_summary=False)
+        _save(db, row, state)
 
 def pump_tick():
     """Consume each due occurrence before publish; never replay missed/uncertain actions."""
@@ -232,11 +412,18 @@ def pump_tick():
         for name in order:
             with SessionLocal() as db:
                 row,state=_load(db);schedule=state['pump_schedules'][name]
-                if not state[MODE_KEYS[name]] or not schedule['next_run']: continue
+                mode = pump_mode(state, name)
+                if mode not in ('timed', 'hybrid') or not schedule['next_run']: continue
                 now=datetime.now()
-                if now<datetime.fromisoformat(schedule['next_run']): continue
+                due = datetime.fromisoformat(schedule['next_run'])
+                if now < due: continue
                 # Rebase, rather than looping over missed intervals after downtime.
-                schedule['next_run']=(now+timedelta(seconds=schedule['interval_sec'])).isoformat()
+                if mode == 'hybrid':
+                    schedule['next_run'] = (due + HYBRID_INTERVAL * ((now - due) // HYBRID_INTERVAL + 1)).isoformat()
+                    _clear_pump_sequence(schedule)
+                    schedule.update(hybrid_base_command='', hybrid_observe_after='')
+                else:
+                    schedule['next_run'] = (now + timedelta(seconds=schedule['interval_sec'])).isoformat()
                 board=ds.get_status()
                 reason=''
                 if not board.online: reason='设备离线，本次跳过'
@@ -244,7 +431,7 @@ def pump_tick():
                 elif not board.automation.get(name): reason='板端自动模式未确认，本次跳过'
                 schedule['last_reason']=reason or '本次定时机会已受理'
                 _save(db,row,state)
-                duration=schedule['duration_ms']
+                duration = hybrid_base_duration(schedule) if mode == 'hybrid' else schedule['duration_ms']
             if reason:
                 with SessionLocal() as db:
                     row,state=_load(db);_event(state,f'{name}：{reason}');_save(db,row,state)
