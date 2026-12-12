@@ -36,6 +36,9 @@ export function stopAllOutputs() { return http.post('/device/emergency-stop') }
 
 export function fetchAutomation() { return http.get('/device/automation') }
 export function setAutomation(actuator, enabled) { return http.post('/device/automation', {actuator, enabled}) }
+export function resetAiCounts() { return http.post('/device/automation/reset-counts') }
+export function resetSprayCooldown() { return http.post('/device/automation/reset-spray-cooldown') }
+export function resetPumpCooldown(actuator) { return http.post(`/device/automation/reset-pump-cooldown/${actuator}`) }
 
 export function saveLightDelays(low_sec, high_sec) { return http.post("/device/light-delays", {low_sec, high_sec}) }
 

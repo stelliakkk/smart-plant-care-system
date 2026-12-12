@@ -62,6 +62,28 @@ def automation_mode(request: ModeRequest):
     try: return automation_service.configure(request.actuator, request.enabled)
     except ValueError as exc: raise HTTPException(400,str(exc)) from None
 
+
+@router.post('/automation/reset-counts', summary='清零 AI 连续判定次数')
+def clear_automation_counts():
+    return automation_service.clear_ai_counts()
+
+
+@router.post('/automation/reset-spray-cooldown', summary='清除喷洒冷却')
+def clear_spray_cooldown():
+    try:
+        return automation_service.clear_spray_cooldown()
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@router.post('/automation/reset-pump-cooldown/{actuator}', summary='清除补水泵或施肥泵的 AI 冷却')
+def clear_pump_cooldown(actuator: Literal['pump', 'fertilizer']):
+    try:
+        return automation_service.clear_pump_cooldown(actuator)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
 @router.post('/light-delays')
 def light_delays(request: LightDelays):
     return command_service.submit(LightDelayCommand(**request.model_dump()), internal=True)

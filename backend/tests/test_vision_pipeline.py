@@ -44,7 +44,9 @@ def mocked_http(monkeypatch):
     monkeypatch.setattr(vs.httpx, 'Client', lambda **kwargs: original(transport=httpx.MockTransport(handle), **kwargs))
     return outcome, calls
 
-def test_high_resolution_capture_analysis_and_api_history(mocked_http):
+@pytest.mark.parametrize('printed_demo', [False, True])
+def test_high_resolution_capture_analysis_and_api_history(mocked_http, monkeypatch, printed_demo):
+    monkeypatch.setattr(settings, 'vision_printed_demo', printed_demo)
     record = vs.run_once('manual')
     assert record['status'] == 'done'
     assert (record['width'], record['height']) == (1600,1200)
@@ -53,7 +55,8 @@ def test_high_resolution_capture_analysis_and_api_history(mocked_http):
     calls = mocked_http[1]
     payload = json.loads(calls[1].content)
     assert payload['thinking']['type'] == 'enabled'
-    assert payload['messages'][0] == {'role':'system','content':vs.PROMPT}
+    expected_prompt = vs.PROMPT + ('\n\n' + vs.PRINTED_DEMO_PROMPT if printed_demo else '')
+    assert payload['messages'][0] == {'role':'system','content':expected_prompt}
     assert payload['messages'][1]['content'][1]['image_url']['url'].startswith('data:image/jpeg;base64,')
     assert calls[1].headers['Authorization'] == 'Bearer test-only-key'
     with operator_client(app) as client:
@@ -63,14 +66,15 @@ def test_high_resolution_capture_analysis_and_api_history(mocked_http):
         assert len(client.get('/api/vision/history').json()['items']) == 1
         assert client.get('/api/vision/history?limit=0').status_code == 422
 
-def test_pest_fields_and_scheduled_policy_hook(mocked_http,monkeypatch):
+@pytest.mark.parametrize('source', ['manual', 'scheduled'])
+def test_pest_fields_and_policy_hook(mocked_http, monkeypatch, source):
     mocked_http[0]['content'].update(pest_status='detected',pest_evidence='清晰可见虫体')
     evaluated=[]
     from app.services import automation_service
     monkeypatch.setattr(automation_service,'evaluate',lambda record:evaluated.append(record))
-    record=vs.run_once()
+    record=vs.run_once(source)
     assert record['status']=='done' and record['result']['pest_status']=='detected'
-    assert evaluated[0]['id']==record['id'] and evaluated[0]['source']=='scheduled'
+    assert evaluated[0]['id']==record['id'] and evaluated[0]['source']==source
     with operator_client(app) as client:
         assert client.get('/api/vision/record/'+str(record['id'])).json()['id']==record['id']
         assert client.get('/api/vision/record/99999999').status_code==404

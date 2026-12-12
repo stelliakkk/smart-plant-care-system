@@ -1,6 +1,7 @@
 """Single-worker automation. All policy/command transactions share the command lock."""
 import json
 from datetime import datetime, timedelta
+from sqlalchemy import select
 from app.config import settings
 from app.db.models import AutomationState, ActuatorCommand
 from app.db.session import SessionLocal
@@ -11,6 +12,7 @@ COOLDOWN = timedelta(hours=48)
 MODE_KEYS={'grow_light':'light_auto','spray':'spray_auto','pump':'pump_auto','fertilizer':'fertilizer_auto'}
 PUMPS=('pump','fertilizer')
 AI_PUMP_DURATION_MS = 3000
+AI_PAIR_WINDOW = timedelta(minutes=10)
 AI_PUMP_COOLDOWN = {'pump': timedelta(minutes=30), 'fertilizer': timedelta(days=1)}
 PUMP_LABELS = {'pump': '补水泵', 'fertilizer': '施肥泵'}
 HYBRID_INTERVAL = timedelta(hours=24)
@@ -113,8 +115,6 @@ def configure(actuator, enabled):
 def set_pump_mode(actuator, mode):
     if actuator not in PUMPS or (mode not in ('off', 'timed', 'ai') and (actuator, mode) != ('pump', 'hybrid')):
         raise ValueError('不支持的泵或模式')
-    if mode in ('ai', 'hybrid') and settings.vision_interval_sec <= 0:
-        raise ValueError('请先开启定时拍照分析')
     with cs.control_lock, SessionLocal() as db:
         row, state = _load(db)
         schedule = state['pump_schedules'][actuator]
@@ -182,7 +182,7 @@ def reserve_spray(command_id, source="manual"):
 def spray_ack(command_id, result, reason):
     with SessionLocal() as db:
         row, state = _load(db)
-        if state['last_command'] != command_id: return
+        if state['last_command'] != command_id or not state['cooldown_until']: return
         if result == 'running':
             state['cooldown_until'] = (datetime.now()+COOLDOWN).isoformat()
             _event(state, 'S3 确认输出开启，冷却 48 小时')
@@ -193,11 +193,20 @@ def spray_ack(command_id, result, reason):
         else: _event(state, '喷洒执行情况未知或异常，保留冷却')
         _save(db, row, state)
 
+def _outside_ai_window(last, photo_time):
+    return last is not None and not timedelta(0) < photo_time - last <= AI_PAIR_WINDOW
+
+
+def _failed_photo_reason(count, expired):
+    if expired:
+        return '抓拍或分析失败，上一张判定已超时，计数归零'
+    return f'跳过失败记录，保留 AI 判定次数 {count}/2'
+
+
 def _evaluate_ai_pumps(state, record, photo_time, now, board):
     ready = []
     result = record.get('result') or {}
     fresh = record.get('status') == 'done' and 0 <= (now - photo_time).total_seconds() <= 180
-    max_gap = max(360, settings.vision_interval_sec + 60)
     for actuator in PUMPS:
         mode = pump_mode(state, actuator)
         if mode not in ('ai', 'hybrid'):
@@ -206,8 +215,14 @@ def _evaluate_ai_pumps(state, record, photo_time, now, board):
         last = datetime.fromisoformat(schedule['ai_last_photo']) if schedule['ai_last_photo'] else None
         since = datetime.fromisoformat(schedule['ai_eligible_after']) if schedule['ai_eligible_after'] else datetime.min
         until = datetime.fromisoformat(schedule['ai_cooldown_until']) if schedule['ai_cooldown_until'] else datetime.min
-        if last and not 0 < (photo_time - last).total_seconds() <= max_gap:
+        out_of_sequence = _outside_ai_window(last, photo_time)
+        if out_of_sequence:
             _clear_pump_sequence(schedule)
+        if record.get('status') == 'error':
+            reason = _failed_photo_reason(schedule['ai_count'], out_of_sequence)
+            schedule['last_reason'] = reason
+            _event(state, f'{PUMP_LABELS[actuator]}：{reason}', record['id'], update_summary=False)
+            continue
         reason = ''
         if not fresh or photo_time <= since:
             reason = '照片过期或分析无效，计数归零'
@@ -253,7 +268,7 @@ def _evaluate_ai_pumps(state, record, photo_time, now, board):
     return ready[0]
 
 def evaluate(record):
-    if record.get('source') != 'scheduled': return
+    if record.get('source') not in ('scheduled', 'manual'): return
     with cs.control_lock, SessionLocal() as db:
         row, state = _load(db)
         if record['id'] <= state['last_record']: return
@@ -264,25 +279,28 @@ def evaluate(record):
         photo_time = record['ts']
         if isinstance(photo_time,str): photo_time = datetime.fromisoformat(photo_time)
         last = datetime.fromisoformat(state['last_photo']) if state['last_photo'] else None
-        # No old, interrupted or long-gap analyses may form a consecutive pair.
-        if last and (photo_time-last).total_seconds() > max(360, settings.vision_interval_sec+60): state['count']=0
+        out_of_sequence = _outside_ai_window(last, photo_time)
+        if out_of_sequence:
+            state.update(count=0, last_photo='')
+        failed = record.get('status') == 'error'
         valid = (record.get('status')=='done' and result.get('pest_status')=='detected' and
-                 bool(result.get('pest_evidence','').strip()) and (now-photo_time).total_seconds() <= 180)
+                 bool(result.get('pest_evidence','').strip()) and 0 <= (now-photo_time).total_seconds() <= 180)
         board = ds.get_status()
         reason = ''
-        if not state['spray_auto']: reason='自动喷洒暂停'
+        if failed: reason = _failed_photo_reason(state['count'], out_of_sequence)
+        elif not state['spray_auto']: reason='自动喷洒暂停'
         elif now < until: reason='冷却中，未喷洒'
         elif photo_time < until or (state['eligible_after'] and photo_time <= datetime.fromisoformat(state['eligible_after'])): reason='旧照片不计入当前检测周期'
         elif not valid: reason='无明确虫害或分析无效，连续检测清零'
         elif not board.online or not board.automation_ready or not board.automation.get('spray'): reason='S3 离线或自动模式尚未确认'
         elif board.actuators.get('spray') is not False: reason='农药泵状态未知或正在运行'
-        if reason:
+        if reason and not failed:
             state['count']=0; state['last_photo']=''
-        else:
+        elif not reason:
             state['count'] += 1; state['last_photo']=photo_time.isoformat()
             reason=f'明确虫害，连续检测 {state["count"]}/2'
         _event(state, reason, record['id'])
-        trigger = state['count'] >= 2
+        trigger = not failed and state['count'] >= 2
         if trigger: state['count']=0; state['last_photo']=''
         ai_pump = _evaluate_ai_pumps(state, record, photo_time, now, board)
         _save(db, row, state)
@@ -301,15 +319,78 @@ def evaluate(record):
                 _event(state, f'{PUMP_LABELS[ai_pump]}：{reason}', record['id'], update_summary=False)
                 _save(db, row, state)
 
+def _clear_ai_sequences(state, eligible_after):
+    state.update(count=0, last_photo='', eligible_after=eligible_after)
+    for name in PUMPS:
+        schedule = state['pump_schedules'][name]
+        _clear_pump_sequence(schedule)
+        schedule['ai_eligible_after'] = eligible_after
+
+
+def clear_ai_counts():
+    with cs.control_lock, SessionLocal() as db:
+        row, state = _load(db)
+        _clear_ai_sequences(state, datetime.now().isoformat())
+        reason = '操作员已清零 AI 判定次数，等待新照片'
+        for name in PUMPS:
+            if pump_mode(state, name) in ('ai', 'hybrid'):
+                state['pump_schedules'][name]['last_reason'] = reason
+        _event(state, reason)
+        _save(db, row, state)
+        return status()
+
+
+def clear_spray_cooldown():
+    with cs.control_lock, SessionLocal() as db:
+        row, state = _load(db)
+        now = datetime.now()
+        if state['cooldown_until'] and datetime.fromisoformat(state['cooldown_until']) > now:
+            board = ds.get_status()
+            command = db.get(ActuatorCommand, state['last_command']) if state['last_command'] else None
+            if not board.online or board.actuators.get('spray') is not False:
+                raise ValueError('请等 S3 在线并确认农药泵已关闭')
+            if command and command.result in ('pending', 'running'):
+                raise ValueError('喷洒指令仍在执行或等待回执，请稍后重试')
+            state.update(cooldown_until='', reservation_previous_until='', count=0,
+                         last_photo='', eligible_after=now.isoformat())
+            _event(state, '操作员已清除喷洒冷却，等待新照片')
+            _save(db, row, state)
+        return status()
+
+
+def clear_pump_cooldown(actuator):
+    with cs.control_lock, SessionLocal() as db:
+        row, state = _load(db)
+        schedule = state['pump_schedules'][actuator]
+        now = datetime.now()
+        until = schedule['ai_cooldown_until']
+        if until and datetime.fromisoformat(until) > now:
+            board = ds.get_status()
+            label = PUMP_LABELS[actuator]
+            if not board.online or board.actuators.get(actuator) is not False:
+                raise ValueError(f'请等 S3 在线并确认{label}已关闭')
+            active = db.scalar(select(ActuatorCommand.command_id).where(
+                ActuatorCommand.device_id == settings.device_id, ActuatorCommand.boot_id == board.boot_id,
+                ActuatorCommand.actuator == actuator, ActuatorCommand.action == 'on',
+                ActuatorCommand.result.in_(('pending', 'running'))).limit(1))
+            if active:
+                raise ValueError(f'{label}指令仍在执行或等待回执，请稍后重试')
+            _clear_pump_sequence(schedule)
+            reason = '操作员已清除 AI 冷却，等待新照片'
+            schedule.update(ai_cooldown_until='', ai_eligible_after=now.isoformat(), last_reason=reason)
+            _event(state, f'{label}：{reason}', update_summary=False)
+            _save(db, row, state)
+        return status()
+
+
 def reset_sequence():
     with cs.control_lock, SessionLocal() as db:
-        row,state=_load(db); state['count']=0;state['last_photo']='';state['eligible_after']=datetime.now().isoformat()
+        row, state = _load(db)
+        now = datetime.now()
+        _clear_ai_sequences(state, now.isoformat())
         for name in PUMPS:
             schedule=state['pump_schedules'][name]
-            _clear_pump_sequence(schedule)
-            schedule['ai_eligible_after'] = state['eligible_after']
             mode = pump_mode(state, name)
-            now = datetime.now()
             if mode == 'hybrid':
                 due = datetime.fromisoformat(schedule['next_run']) if schedule['next_run'] else now + HYBRID_INTERVAL
                 if due <= now:

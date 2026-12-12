@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
 import pytest
 from tests.client import operator_client
+from app.core.access import credentials
 from sqlalchemy import delete
 from app.main import app, _on_status
 from app.config import settings
@@ -86,7 +87,7 @@ def test_hybrid_waits_for_completion_and_fresh_dry_pair(isolated, ai_clock):
     auto.evaluate(dict(id=3, ts=completed + timedelta(minutes=29), source='scheduled', status='done',
                        result=dict(water_status='dry_signs')))
     assert auto.status()['pump_schedules']['pump']['ai_count'] == 0
-    ai_photo(ai_clock, 4, water='dry_signs')
+    ai_photo(ai_clock, 4, water='dry_signs', source='manual')
     assert auto.status()['pump_schedules']['pump']['ai_count'] == 1
     ai_photo(ai_clock, 5, water='dry_signs')
     assert [(p['actuator'],p['duration_ms']) for p in isolated] == [('pump', 2400), ('pump', 3000)]
@@ -168,14 +169,15 @@ def test_hybrid_api_water_only_and_legacy_modes_still_available(isolated, ai_clo
     ('pump', {'water': 'dry_signs'}),
     ('fertilizer', {'nutrient': 'deficiency_signs'}),
 ])
-def test_ai_pair_runs_one_limited_command_and_cooldown_survives_restart(isolated, ai_clock, actuator, fields):
+def test_manual_ai_pair_runs_one_limited_command_and_keeps_cooldown(isolated, ai_clock, monkeypatch, actuator, fields):
+    monkeypatch.setattr(settings, 'vision_interval_sec', 0)
     ds.get_status().automation[actuator] = True
     auto.set_pump_mode(actuator, 'ai')
-    ai_photo(ai_clock, 1, **fields)
+    ai_photo(ai_clock, 1, source='manual', **fields)
     assert auto.status()['pump_schedules'][actuator]['ai_count'] == 1
     auto.pump_tick()
     assert not isolated
-    ai_photo(ai_clock, 2, **fields)
+    ai_photo(ai_clock, 2, source='manual', **fields)
     assert [(p['actuator'], p['duration_ms'], p['source']) for p in isolated] == [(actuator, 3000, 'auto')]
     ack(isolated[0], 'running')
     ack(isolated[0], 'done')
@@ -204,19 +206,89 @@ def test_ai_simultaneous_priority_consumes_fertilizer_pair(isolated, ai_clock):
     ai_photo(ai_clock, 4, nutrient='deficiency_signs')
     assert [p['actuator'] for p in isolated] == ['pump', 'fertilizer']
 
-def test_ai_ignores_manual_and_resets_on_overwater_or_failure(isolated, ai_clock):
+def test_fertilizer_resets_on_overwater_and_skips_failure(isolated, ai_clock):
     ds.get_status().automation['fertilizer'] = True
     auto.set_pump_mode('fertilizer', 'ai')
     ai_photo(ai_clock, 1, nutrient='deficiency_signs', source='manual')
-    assert auto.status()['pump_schedules']['fertilizer']['ai_count'] == 0
-    ai_photo(ai_clock, 2, nutrient='deficiency_signs')
-    ai_photo(ai_clock, 3, water='excess_signs', nutrient='deficiency_signs')
+    assert auto.status()['pump_schedules']['fertilizer']['ai_count'] == 1
+    ai_photo(ai_clock, 2, water='excess_signs', nutrient='deficiency_signs')
     assert auto.status()['pump_schedules']['fertilizer']['ai_count'] == 0
     ai_photo(ai_clock, 4, nutrient='deficiency_signs')
     ai_photo(ai_clock, 5, status='error')
+    assert auto.status()['pump_schedules']['fertilizer']['ai_count'] == 1
+    ai_photo(ai_clock, 6, water='excess_signs', nutrient='deficiency_signs')
     assert auto.status()['pump_schedules']['fertilizer']['ai_count'] == 0
-    ai_photo(ai_clock, 6, nutrient='deficiency_signs')
     assert not isolated
+
+
+@pytest.mark.parametrize(('actuator', 'fields', 'duration'), [
+    ('pump', {'water_status': 'dry_signs'}, 3000),
+    ('fertilizer', {'nutrient_status': 'deficiency_signs'}, 3000),
+    ('spray', {'pest_status': 'detected', 'pest_evidence': '多片叶有啃食孔'}, 2000),
+])
+@pytest.mark.parametrize('gap_sec', [600, 601])
+def test_ai_pair_skips_failed_photo_within_ten_minutes(isolated, ai_clock, actuator, fields, duration, gap_sec):
+    ds.get_status().automation[actuator] = True
+    if actuator == 'spray':
+        auto.configure(actuator, True)
+    else:
+        auto.set_pump_mode(actuator, 'ai')
+    first = ai_clock.now() + timedelta(seconds=1)
+    ai_clock.current = first
+    auto.evaluate(dict(id=1, ts=first, source='manual', status='done', result=fields))
+    ai_clock.current = first + timedelta(minutes=5)
+    auto.evaluate(dict(id=2, ts=ai_clock.now(), source='scheduled', status='error'))
+    state = auto.status()
+    count = state['count'] if actuator == 'spray' else state['pump_schedules'][actuator]['ai_count']
+    assert count == 1 and not isolated
+    ai_clock.current = first + timedelta(seconds=gap_sec)
+    auto.evaluate(dict(id=3, ts=ai_clock.now(), source='manual', status='done', result=fields))
+    if gap_sec == 600:
+        assert [(packet['actuator'], packet['duration_ms']) for packet in isolated] == [(actuator, duration)]
+    else:
+        state = auto.status()
+        count = state['count'] if actuator == 'spray' else state['pump_schedules'][actuator]['ai_count']
+        assert count == 1 and not isolated
+
+
+@pytest.mark.parametrize(('actuator', 'water', 'nutrient'), [
+    ('pump', 'dry_signs', 'normal'), ('fertilizer', 'unknown', 'deficiency_signs'),
+])
+def test_operator_clears_only_selected_pump_cooldown(isolated, ai_clock, actuator, water, nutrient):
+    ds.get_status().automation[actuator] = True
+    auto.set_pump_mode(actuator, 'ai')
+    for photo_id in (1, 2):
+        ai_photo(ai_clock, photo_id, water=water, nutrient=nutrient)
+    assert [packet['actuator'] for packet in isolated] == [actuator]
+    other = 'fertilizer' if actuator == 'pump' else 'pump'
+    until = (ai_clock.now() + timedelta(hours=2)).isoformat()
+    with cs.control_lock, SessionLocal() as db:
+        row, state = auto._load(db)
+        state['cooldown_until'] = until
+        state['pump_schedules'][other]['ai_cooldown_until'] = until
+        state['pump_schedules']['pump']['hybrid_add_until'] = until
+        auto._save(db, row, state)
+    path = f'/api/device/automation/reset-pump-cooldown/{actuator}'
+    client = operator_client(app)
+    viewer = {'Authorization': 'Bearer ' + credentials()['viewer']}
+    assert client.post(path, headers=viewer).status_code == 403
+    assert client.post(path).status_code == 409
+    ack(isolated[0], 'running')
+    assert client.post(path).status_code == 409
+    ack(isolated[0], 'done')
+    ds.get_status().actuators[actuator] = True
+    assert client.post(path).status_code == 409
+    ds.get_status().actuators[actuator] = False
+    response = client.post(path)
+    assert response.status_code == 200
+    state = response.json()
+    assert state['pump_modes'][actuator] == 'ai'
+    assert state['pump_schedules'][actuator]['ai_cooldown_until'] == ''
+    assert state['pump_schedules'][other]['ai_cooldown_until'] == state['cooldown_until'] == until
+    assert state['pump_schedules']['pump']['hybrid_add_until'] == until
+    assert len(isolated) == 1
+    ai_photo(ai_clock, 3, water=water, nutrient=nutrient, source='manual')
+    assert auto.status()['pump_schedules'][actuator]['ai_count'] == 1 and len(isolated) == 1
 
 def test_pump_mode_switch_disables_other_trigger_and_manual_pauses(isolated, ai_clock):
     ds.get_status().automation['pump'] = True

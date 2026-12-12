@@ -39,7 +39,7 @@ def analyze_now():
         raise HTTPException(503, '相机离线，请检查 CAM 的 Wi-Fi 和 MQTT')
     if not vision_service.submit():
         raise HTTPException(409, '已有拍照分析任务正在执行，请稍候')
-    return dict(accepted=True, analyzed=False, message='已开始拍照，结果将自动更新')
+    return dict(accepted=True, analyzed=False, message='已开始拍照，结果将参与已启用的 AI 自动判定')
 
 @router.get('/record/{record_id}')
 def record_by_id(record_id: int):

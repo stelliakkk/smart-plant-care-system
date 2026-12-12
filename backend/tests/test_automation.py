@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import delete
 from tests.client import operator_client
+from app.core.access import credentials
 from app.main import app
 from app.db.models import AutomationState, ActuatorCommand
 from app.db.session import init_db, SessionLocal
@@ -52,17 +53,77 @@ def test_uncertain_breaks_sequence(setup,pest):
     policy(spray_auto=True);auto.evaluate(photo(1));auto.evaluate(photo(2,pest));auto.evaluate(photo(3))
     assert auto.status()['count']==1 and not setup
 
-def test_failure_and_no_evidence_reset(setup):
+def test_failed_analysis_is_skipped_but_success_without_evidence_clears_count(setup):
     policy(spray_auto=True);auto.evaluate(photo(1))
     bad=photo(2);bad['status']='error';auto.evaluate(bad)
-    assert auto.status()['count']==0
+    assert auto.status()['count']==1
     bad=photo(3);bad['result']['pest_evidence']='';auto.evaluate(bad)
     assert not setup and auto.status()['count']==0
 
-def test_manual_capture_and_duplicates_do_not_accelerate(setup):
-    policy(spray_auto=True);auto.evaluate(photo(1));auto.evaluate(photo(1))
-    manual=photo(2);manual['source']='manual';auto.evaluate(manual)
-    assert auto.status()['count']==1 and not setup
+@pytest.mark.parametrize('second_source', ['manual', 'scheduled'])
+def test_manual_capture_counts_but_duplicate_does_not(setup, second_source):
+    policy(spray_auto=True)
+    manual = dict(photo(1), source='manual')
+    auto.evaluate(manual)
+    auto.evaluate(manual)
+    assert auto.status()['count'] == 1 and not setup
+    auto.evaluate(dict(photo(2), source=second_source))
+    assert [(packet['actuator'], packet['duration_ms']) for packet in setup] == [('spray', 2000)]
+
+
+def test_operator_clears_all_ai_counts_without_changing_modes_or_cooldowns(setup):
+    next_run = (datetime.now() + timedelta(hours=10)).isoformat()
+    cooldown = (datetime.now() + timedelta(hours=23)).isoformat()
+    policy(spray_auto=True, pump_auto=True, fertilizer_auto=True, count=1, cooldown_until=cooldown,
+           pump_schedules={'pump': dict(mode='hybrid', ai_count=1, next_run=next_run, hybrid_add_until=cooldown),
+                           'fertilizer': dict(mode='ai', ai_count=1, ai_cooldown_until=cooldown)})
+    response = operator_client(app).post('/api/device/automation/reset-counts')
+    assert response.status_code == 200
+    state = response.json()
+    assert state['count'] == 0 and state['spray_auto'] and state['cooldown_until'] == cooldown
+    water = state['pump_schedules']['pump']
+    fertilizer = state['pump_schedules']['fertilizer']
+    assert water['ai_count'] == fertilizer['ai_count'] == 0
+    assert (water['next_run'], water['hybrid_add_until'], fertilizer['ai_cooldown_until']) == (next_run, cooldown, cooldown)
+    assert state['pump_modes'] == {'pump': 'hybrid', 'fertilizer': 'ai'}
+    assert state['eligible_after'] == water['ai_eligible_after'] == fertilizer['ai_eligible_after']
+    assert not setup
+
+
+def test_spray_cooldown_reset_waits_for_off_and_new_photos(setup):
+    policy(spray_auto=True)
+    auto.evaluate(photo(1))
+    auto.evaluate(photo(2))
+    path = '/api/device/automation/reset-spray-cooldown'
+    client = operator_client(app)
+    assert client.post(path).status_code == 409
+    receipt(setup[0], 'running')
+    assert client.post(path).status_code == 409
+    receipt(setup[0], 'done')
+    ds.get_status().actuators['spray'] = True
+    assert client.post(path).status_code == 409
+    ds.get_status().actuators['spray'] = False
+    old = dict(photo(3), source='manual')
+    response = client.post(path)
+    assert response.status_code == 200
+    state = response.json()
+    assert state['cooldown_remaining_sec'] == 0 and state['count'] == 0 and state['spray_auto']
+    assert state['spray_command_status']['result'] == 'done'
+    assert '操作员已清除喷洒冷却' in state['events'][0]['reason']
+    auto.evaluate(old)
+    assert auto.status()['count'] == 0 and len(setup) == 1
+    auto.evaluate(dict(photo(4), source='manual'))
+    auto.evaluate(dict(photo(5), source='manual'))
+    assert len(setup) == 2
+
+
+def test_viewer_cannot_reset_automation_state(setup):
+    client = operator_client(app)
+    viewer = {'Authorization': 'Bearer ' + credentials()['viewer']}
+    for action in ('reset-counts', 'reset-spray-cooldown'):
+        response = client.post('/api/device/automation/' + action, headers=viewer)
+        assert response.status_code == 403
+    assert not setup
 
 def test_old_and_long_gap_photos(setup):
     policy(spray_auto=True);auto.evaluate(photo(1))

@@ -83,6 +83,7 @@ class Settings(BaseSettings):
     camera_frame_interval_sec: int = 0  # Legacy metadata polling is no longer scheduled.
     camera_http_timeout_sec: float = 20.0
     vision_interval_sec: int = Field(default=300, ge=0)
+    vision_printed_demo: bool = False
     vision_retention_days: int = Field(default=7, ge=1)
     image_storage_dir: str = ""
 

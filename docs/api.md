@@ -19,6 +19,9 @@
 | GET /api/device/control-log?limit=30 | 最近指令与running/done/rejected/failed/timeout状态 |
 | POST /api/device/emergency-stop | 暂停四路自动并分别下发off；离线无法保证指令送达 |
 | GET /api/device/automation | 四路模式、板端确认、两路定时参数/下次时间/回执、光照、虫害计数、48小时冷却和事件 |
+| POST /api/device/automation/reset-counts | operator 清零补水、施肥及喷洒的 AI 连续次数 |
+| POST /api/device/automation/reset-spray-cooldown | operator 清除喷洒冷却及虫害次数；无法确认泵已关闭或喷洒指令未完成时返回 409 |
+| POST /api/device/automation/reset-pump-cooldown/{actuator} | operator 清除对应泵的 AI 冷却与次数，actuator 为 pump 或 fertilizer；无法确认该泵已关闭或指令未完成时返回 409 |
 | POST /api/device/automation | {actuator:pump|fertilizer|spray|grow_light, enabled:boolean}；未配置定时参数时启用400 |
 | POST /api/device/pump-schedule | {actuator:pump|fertilizer, interval_sec:60..604800, duration_ms:1..30000}，必须整数；保存后暂停 |
 
@@ -57,7 +60,7 @@ latest/history额外返回ec_estimate、ec_reference_id；与原始soil_ec分开
 | 方法/路径 | 内容 |
 |---|---|
 | GET /api/vision/camera/status | CAM在线、拍照地址是否发现、分析忙、Key配置、间隔/保留天数；legacy latest_frame是历史元数据，不是当前照片 |
-| POST /api/vision/analyze | 异步202；忙409；离线503；手动抓拍不触发喷洒 |
+| POST /api/vision/analyze | 异步 202；忙 409；离线 503；手动抓拍结果参与已启用的 AI 自动判定 |
 | GET /api/vision/latest | available/data/busy |
 | GET /api/vision/history?limit=30&before_id=… | items/next_cursor，7天内按ID降序分页 |
 | GET /api/vision/record/{id} | 单条照片与结果，过期/不存在404 |

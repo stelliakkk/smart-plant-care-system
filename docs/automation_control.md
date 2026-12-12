@@ -10,11 +10,11 @@ S3基于BH1750本地控制：低于100 lux持续10秒开灯，高于300 lux持�
 
 ## 农药泵
 
-仅相邻定时照片分析done、pest_status=detected且pest_evidence非空可累计。疑似、未知、失败、设备离线、模式未确认或泵状态未知均清零；手动抓拍不计数。完成分析时照片超过180秒或拍摄间隔超过配置周期+60秒（最低360秒）不能构成连续检测。
+定时或手动抓拍分析为 done、pest_status=detected 且 pest_evidence 非空时可累计。分析成功但判为疑似、未知或不符合虫害条件时清零，设备离线、模式未确认或泵状态未知也会清零。同一条照片记录只评估一次。
 
 连续两次符合条件下发spray/on/2000ms/source=auto；发布前持久化冷却预留。running从确认开启时冷却48小时，回执丢失或停止失败保留保守冷却；明确未发布、被拒绝或开启失败恢复此前冷却。手动喷洒也更新冷却，手动拒绝不会清除前一次真实喷洒的冷却。
 
-冷却期间仍每300秒拍照分析、保留7天。冷却结束后只用新照片重新累计；服务/S3重启清零次数，旧照片不计入新周期。仅输出设置回执，不是实际喷出药量测量。
+冷却期间仍每 300 秒拍照分析、保留 7 天。冷却结束后只用新照片重新累计。operator 可在农药泵的自动策略中清除喷洒冷却，须由在线 S3 确认输出关闭且喷洒指令已处理完毕。清除后从新照片开始计数。服务或 S3 重启清零次数，旧照片不计入新周期。回执确认板端输出，实际喷出量需测量。
 
 ## 补水泵与施肥泵：清水演示
 
@@ -26,7 +26,8 @@ S3基于BH1750本地控制：低于100 lux持续10秒开灯，高于300 lux持�
 
 ### AI 自动
 
-- 两次连续的新定时分析均为缺水时，补水泵运行 3 秒。两次均为缺素时，施肥泵运行 3 秒。该张若判为过水，施肥计数清零。手动抓拍不计入。
+- 手动抓拍和定时抓拍共用连续计数。两次连续分析均为缺水时，补水泵运行 3 秒。两次均为缺素时，施肥泵运行 3 秒。该张若判为过水，施肥计数清零。
+- 三路 AI 判定均跳过抓拍或分析失败的记录。从上一张命中照片的拍摄时间算起，下一张成功且命中的照片相隔最多 10 分钟，超出后从新照片开始累计。每张有效照片仍须在拍摄记录创建后 180 秒内完成分析。
 - 两路同时命中时只提交补水。施肥从补水判断之后的新照片重新累计。设备离线、过期或无效分析不累计。发出指令前记录冷却，补水冷却 30 分钟、施肥冷却 24 小时，供清水演示。重启与切换模式保留 AI 冷却，清除连续计数。
 - 网页显示连续次数、冷却、判断原因及 S3 回执。板端沿用自动开关协议、互斥及限时停止。
 
@@ -57,6 +58,10 @@ GET /api/device/automation返回四路期望模式、board_modes、automation_re
 POST /api/device/pump-mode 接收 `{"actuator":"pump","mode":"ai"}`。actuator 可为 pump 或 fertilizer，mode 可为 off、timed 或 ai，只有 pump 支持 hybrid。状态包含 pump_modes、ai_pump_duration_ms，以及各路 pump_schedules 中的 ai_count 和 ai_cooldown_until。混合模式另提供基础补水时长、可计入的拍摄时间及下一次追加额度恢复时间。
 
 POST /api/device/pump-schedule请求actuator=pump|fertilizer、interval_sec、duration_ms，保存并暂停。POST /api/device/automation请求actuator、enabled，支持四路；未配置定时参数启用返回400。
+
+控制页的「清零 AI 判定次数」通过 `POST /api/device/automation/reset-counts` 清零三路泵的连续次数，从点击后拍摄的新照片开始计数。「清除喷洒冷却」通过 `POST /api/device/automation/reset-spray-cooldown` 清除农药泵冷却和虫害计数。农药泵运行、输出未知或指令未完成时返回 409。两项操作都记录在判断日志中。
+
+补水泵和施肥泵的「自动策略」提供各自的清除冷却按钮。`POST /api/device/automation/reset-pump-cooldown/{actuator}` 只清除所选泵的 AI 冷却和计数。设置保留当前模式及基础补水、追加额度等计划。在线 S3 确认所选泵已关闭且指令处理完毕时可操作。
 
 pump_schedules按两路保存interval_sec、duration_ms、next_run、last_command、last_reason，查询时附last_command_status。控制页显示已保存参数、模式、下次时间、跳过原因和回执，编辑中的输入不被周期刷新覆盖。
 

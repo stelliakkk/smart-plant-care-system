@@ -15,6 +15,12 @@ const loadingHistory = ref(false)
 const message = ref('')
 const shown = computed(() => selected.value?.id === latest.value?.id ? latest.value : selected.value || latest.value)
 const result = computed(() => shown.value?.result)
+const scheduleDescription = computed(() => {
+  const seconds = camera.value?.capture_interval_sec ?? 300
+  if (!seconds) return '定时抓拍已关闭，可手动抓拍。'
+  const interval = seconds % 60 === 0 ? `${seconds / 60} 分钟` : `${seconds} 秒`
+  return `每 ${interval} 拍摄一张照片并分析。`
+})
 const states = { capturing: '正在拍照', analyzing: '正在分析', done: '分析完成', error: '任务失败' }
 let timer
 let refreshing = false
@@ -43,9 +49,9 @@ async function run() {
   message.value = ''
   selected.value = null
   try {
-    await analyzeNow()
+    const response = await analyzeNow()
     busy.value = true
-    message.value = '已开始拍照，照片和分析结果会自动更新'
+    message.value = response.message
     await refresh()
   } catch (error) { message.value = error.response?.data?.detail || '请求失败，请检查后端服务' }
   finally { submitting.value = false }
@@ -74,7 +80,7 @@ onBeforeUnmount(() => { disposed = true; clearInterval(timer) })
 
 <template>
   <h1 class="page-title">植物照片与 AI 建议</h1>
-  <p class="page-desc">每 {{ Math.round((camera?.capture_interval_sec || 300) / 60) }} 分钟拍摄一张照片并分析，照片与结果保留 {{ camera?.retention_days || 7 }} 天。</p>
+  <p class="page-desc">{{ scheduleDescription }}照片与结果保留 {{ camera?.retention_days || 7 }} 天。</p>
   <p v-if="message" class="alert">{{ message }}</p>
   <p v-if="camera && !camera.ai_configured" class="alert">尚未配置 DeepSeek API Key。拍照仍会保存；请在后端 .env 中填写密钥并重启后端。</p>
   <div class="grid grid-2">
@@ -88,6 +94,7 @@ onBeforeUnmount(() => { disposed = true; clearInterval(timer) })
       <p v-if="shown" class="hint">{{ new Date(shown.ts).toLocaleString() }}<template v-if="shown.image_url"> · {{ shown.width }} × {{ shown.height }} · {{ Math.round(shown.byte_size / 1024) }} KB</template></p>
       <button class="primary" :disabled="role !== 'operator' || submitting || busy || !camera?.online" @click="run">{{ busy || submitting ? '拍摄分析中…' : '立即抓拍并分析' }}</button>
       <button v-if="selected" style="margin-left:12px" @click="selected = null">返回最新照片</button>
+      <p v-if="role === 'operator'" class="hint">手动抓拍也参与 AI 自动判定，连续符合规则时可触发对应水泵。</p>
     </div>
     <div class="card">
       <h2 class="card-title">🔍 分析建议</h2>
@@ -105,7 +112,7 @@ onBeforeUnmount(() => { disposed = true; clearInterval(timer) })
         <p>可能原因：{{ result.possible_causes }}</p>
         <p>养护建议：{{ result.advice }}</p>
         <p>不确定性：{{ result.uncertainty }}</p>
-        <p class="hint">模型：{{ shown.model }} · 建议供观察参考；自动喷洒是否执行请查看控制页的模式与记录。</p>
+        <p class="hint">模型：{{ shown.model }} · 自动动作与板端回执请查看控制页的记录。</p>
       </template>
       <div v-else class="placeholder">{{ shown ? (states[shown.status] || '暂无分析结果') : '尚无分析结果' }}</div>
     </div>

@@ -1,7 +1,7 @@
 <script setup>
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useDeviceStore } from '@/store/device'
-import { fetchControlLog, stopAllOutputs, fetchAutomation, setAutomation, saveLightDelays, savePumpSchedule, saveDuty, setPumpMode } from '@/api/device'
+import { fetchControlLog, stopAllOutputs, fetchAutomation, setAutomation, saveLightDelays, savePumpSchedule, saveDuty, setPumpMode, resetAiCounts, resetPumpCooldown, resetSprayCooldown } from '@/api/device'
 const store = useDeviceStore()
 const role = inject('accessRole')
 const actuators = [
@@ -36,6 +36,33 @@ async function applyDuty(a) {
   finally {busy.value=''}
 }
 const automation=ref({events:[]})
+const canResetSprayCooldown = computed(() =>
+  automation.value.cooldown_remaining_sec > 0 && store.deviceOnline &&
+  store.status?.actuators?.spray === false &&
+  !['pending', 'running'].includes(automation.value.spray_command_status?.result))
+
+async function resetAutomationState(actuator) {
+  busy.value = actuator ? `${actuator}-cooldown-reset` : 'ai-counts-reset'
+  try {
+    if (actuator === 'spray') {
+      automation.value = await resetSprayCooldown()
+      message.value = '喷洒冷却已清除，等待新照片'
+    } else if (actuator) {
+      automation.value = await resetPumpCooldown(actuator)
+      const pumpName = actuator === 'pump' ? '补水泵' : '施肥泵'
+      message.value = `${pumpName}的 AI 冷却已清除，等待新照片`
+    } else {
+      automation.value = await resetAiCounts()
+      message.value = '三路泵的 AI 判定次数已清零，等待新照片'
+    }
+    await refresh()
+  } catch (e) {
+    message.value = e.response?.data?.detail || '清除失败，请检查后端'
+  } finally {
+    busy.value = ''
+  }
+}
+
 const pumpForms=ref({pump:{interval:'',seconds:'',loaded:false},fertilizer:{interval:'',seconds:'',loaded:false}})
 async function saveSchedule(name) {
   const form=pumpForms.value[name]
@@ -55,6 +82,10 @@ function pumpConfigured(name) {const p=automation.value.pump_schedules?.[name];r
 function pumpCooldown(name) {
   const until = automation.value.pump_schedules?.[name]?.ai_cooldown_until
   return until && new Date(until) > new Date() ? new Date(until).toLocaleString() : ''
+}
+function canResetPumpCooldown(name) {
+  return Boolean(pumpCooldown(name)) && store.deviceOnline && store.status?.actuators?.[name] === false &&
+    !['pending', 'running'].includes(automation.value.pump_schedules?.[name]?.last_command_status?.result)
 }
 async function changePumpMode(name, mode) {
   busy.value = name + '-mode'
@@ -171,9 +202,14 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer)})
         <h1 class="page-title">手动与自动控制</h1>
         <p class="hint">S3 · {{ store.health?.device_id || 'edge01' }} · {{ store.deviceOnline ? '在线' : '离线' }}</p>
       </div>
-      <button type="button" class="stop-all" :disabled="role !== 'operator' || stopping" @click="stopAll">
-        {{ stopping ? '正在提交关闭指令…' : '关闭全部输出' }}
-      </button>
+      <div class="controls">
+        <button v-if="role === 'operator'" type="button" :disabled="stopping || !!busy || !store.backendOnline" @click="resetAutomationState()">
+          {{ busy === 'ai-counts-reset' ? '正在清零…' : '清零 AI 判定次数' }}
+        </button>
+        <button type="button" class="stop-all" :disabled="role !== 'operator' || stopping" @click="stopAll">
+          {{ stopping ? '正在提交关闭指令…' : '关闭全部输出' }}
+        </button>
+      </div>
     </header>
     <p v-if="deviceNotice" class="alert device-notice" role="status">{{ deviceNotice }}</p>
     <p v-if="message" role="status" class="action-status">{{ message }}</p>
@@ -216,8 +252,7 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer)})
             </template>
             <template v-else-if="pumpMode(a.key)==='ai'">
               <p>连续判定{{ a.key==='pump'?'缺水':'缺素' }} {{ automation.pump_schedules?.[a.key]?.ai_count ?? 0 }}/2 · 每次运行 {{ (automation.ai_pump_duration_ms || 3000)/1000 }} 秒</p>
-              <p v-if="pumpCooldown(a.key)">冷却至 {{ pumpCooldown(a.key) }}</p>
-              <p class="hint">只使用新的定时分析。两路同时命中时先补水，施肥等新照片重新累计。</p>
+              <p class="hint">手动与定时抓拍均参与判定。两路同时命中时先补水，施肥等新照片重新累计。</p>
             </template>
             <template v-else>
               <div class="controls">
@@ -228,6 +263,12 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer)})
               <p v-if="pumpMode(a.key)==='timed'">下次执行：{{ automation.pump_schedules?.[a.key]?.next_run?new Date(automation.pump_schedules[a.key].next_run).toLocaleString():'未安排' }}</p>
               <p v-if="a.key==='pump'" class="hint">混合模式只沿用已保存的运行时长，未设置时基础补水 3 秒。</p>
             </template>
+            <div v-if="pumpMode(a.key) === 'ai' || pumpCooldown(a.key)" class="controls">
+              <p>AI 冷却：{{ pumpCooldown(a.key) ? `至 ${pumpCooldown(a.key)}` : '无冷却' }}</p>
+              <button v-if="role === 'operator'" type="button" :disabled="stopping || !!busy || !canResetPumpCooldown(a.key)" @click="resetAutomationState(a.key)">
+                {{ busy === `${a.key}-cooldown-reset` ? '正在清除…' : a.key === 'pump' ? '清除补水冷却' : '清除施肥冷却' }}
+              </button>
+            </div>
             <p>{{ automation.pump_schedules?.[a.key]?.last_reason }}</p>
             <p v-if="automation.pump_schedules?.[a.key]?.last_command_status">最近回执：{{ labels[automation.pump_schedules[a.key].last_command_status.result] || automation.pump_schedules[a.key].last_command_status.result }}</p>
           </div>
@@ -255,7 +296,12 @@ onBeforeUnmount(()=>{disposed=true;clearInterval(timer)})
               <p>冷却：{{ automation.cooldown_remaining_sec>0?Math.ceil(automation.cooldown_remaining_sec/60)+' 分钟剩余':'无冷却' }} <span v-if="automation.cooldown_remaining_sec>0">（截止 {{ new Date(automation.cooldown_until).toLocaleString() }}）</span></p>
               <p>{{ automation.last_reason }}</p>
               <p v-if="automation.spray_command_status">最近喷洒回执：{{ labels[automation.spray_command_status.result] || automation.spray_command_status.result }}</p>
-              <p class="hint">手动操作暂停对应自动模式；手动喷洒也开始冷却。恢复自动不会清除冷却。冷却期间每 5 分钟拍照分析继续。</p>
+              <div v-if="role === 'operator'" class="controls">
+                <button type="button" :disabled="stopping || !!busy || !canResetSprayCooldown" @click="resetAutomationState('spray')">
+                  {{ busy === 'spray-cooldown-reset' ? '正在清除…' : '清除喷洒冷却' }}
+                </button>
+              </div>
+              <p class="hint">手动喷洒也开始冷却。冷却期间继续拍照分析，农药泵关闭且指令处理完毕后可手动清除冷却。</p>
             </template>
           </div>
         </details>
